@@ -305,7 +305,7 @@ public:
         auto op = std::make_unique<ComponentValueOp>();
         op->type = buf.readInt();
         op->componentId = buf.readId();
-        op->valueId = buf.readId();
+        op->valueId = buf.declareId();   // written here: each template copy gets its own
         ops.push_back(std::move(op));
     }
 };
