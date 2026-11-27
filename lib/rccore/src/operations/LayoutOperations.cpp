@@ -1200,15 +1200,18 @@ static std::unordered_map<int, std::string> gFitBoxNeed;
 // ── LayoutLazyList helpers (docs/LAZY_LIST.md) ───────────────────────────
 static float lazyFinite(float v, float dflt) { return std::isfinite(v) ? v : dflt; }
 static float lazyExtent(const LayoutLazyList* l) { return std::max(1.0f, lazyFinite(l->extent, 56.0f)); }
-static float lazyMinExtent(const LayoutLazyList* l) { return std::max(1.0f, lazyFinite(l->minExtent, lazyExtent(l))); }
 static float lazyMaxViewport(const LayoutLazyList* l) { return std::max(1.0f, lazyFinite(l->maxViewport, 2000.0f)); }
+/** The tallest a wrapped row may be. */
+static float lazyMaxRowExtent(const LayoutLazyList* l) { return std::max(1.0f, lazyFinite(l->maxRowExtent, lazyMaxViewport(l))); }
 static int lazyCount(const LayoutLazyList* l, RemoteContext& ctx) {
     float n = std::floor(resolveVar(l->count, ctx));
     return std::isfinite(n) ? (int) std::max(0.0f, n) : 0;
 }
 
-int LayoutLazyList::poolSize() const {
-    return (int) std::ceil(lazyMaxViewport(this) / lazyMinExtent(this)) + MARGIN_ROWS;
+int LayoutLazyList::poolSize(int kind) const {
+    if (kind < (int) pools.size() && pools[kind] > 0) return pools[kind];
+    float min = kind < (int) minExtents.size() ? lazyFinite(minExtents[kind], lazyExtent(this)) : lazyExtent(this);
+    return (int) std::ceil(lazyMaxViewport(this) / std::max(1.0f, min)) + MARGIN_ROWS;
 }
 
 /** Item i's kind: the kinds list's value at i (a template index), else 0. */
@@ -1312,9 +1315,10 @@ static void measureLazyRows(LayoutState& ls, LayoutLazyList* list, PaintContext*
         int item = slot < (int) list->itemOf.size() ? list->itemOf[slot] : -1;
         // A row that took another item measures afresh: its cached measure is the old item's
         // (and GONE when it had none).
+        if (item < 0) continue;   // a row with no item is gone: nothing to measure
         bool fresh = slot < (int) list->measuredItem.size() && list->measuredItem[slot] != item;
         if (slot < (int) list->measuredItem.size()) list->measuredItem[slot] = item;
-        float maxH = wrap ? lazyMaxViewport(list) : e, minH = wrap ? 0.0f : e;
+        float maxH = wrap ? lazyMaxRowExtent(list) : e, minH = wrap ? 0.0f : e;
         if (fresh) {
             // ...and starts visible: the GONE it was given while it had no item is not its own.
             if (item >= 0) measure.get(getComponentId(child)).visibility = VIS_VISIBLE;

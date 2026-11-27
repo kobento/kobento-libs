@@ -182,7 +182,7 @@ public:
                         if (child->opcode() == 201 && list->indexVars.empty()) {   // LAYOUT_CONTENT
                             OpList rows;
                             for (int kind = 0; kind < (int) list->templateIds.size(); kind++) {
-                                for (int s = 0, k = list->poolSize(); s < k; s++) {
+                                for (int s = 0, k = list->poolSize(kind); s < k; s++) {
                                     auto call = std::make_unique<PatternInflation>();
                                     call->patternId = list->templateIds[kind];
                                     int indexVar = mIds.getNextId();

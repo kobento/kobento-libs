@@ -96,10 +96,13 @@ public:
     static constexpr int FLAG_WRAP = 2;
     static constexpr int MARGIN_ROWS = 3;
     int componentId = 0, animationId = 0;
-    float count = 0, extent = 56, minExtent = 56, maxViewport = 2000;   // count may be a variable
+    float count = 0, extent = 56, maxViewport = 2000, maxRowExtent = 2000;   // count may be a variable
     int flags = 0;
     float kinds = 0;                    // a float list (NaN-encoded id); 0: every item is kind 0
+    // Per kind: its template, its smallest row, its pool size (0: enough for maxViewport, plus 3).
     std::vector<int> templateIds;
+    std::vector<float> minExtents;
+    std::vector<int> pools;
     // Per row: its kind, index variable, bitmap id (FLAG_BITMAP) and the item it shows (-1: none).
     std::vector<int> slotKind, indexVars, bitmapIds, itemOf;
     std::vector<int> measuredItem;      // the item each row was last measured for
@@ -116,8 +119,8 @@ public:
     bool isContainer() const override { return true; }
     void apply(RemoteContext& context) override;
 
-    /** The rows of one kind: enough for maxViewport at the smallest row, plus the margin. */
-    int poolSize() const;
+    /** The rows of a kind: its pool, or enough for maxViewport at its smallest row plus the margin. */
+    int poolSize(int kind) const;
 
     static void read(WireBuffer& buf, std::vector<std::unique_ptr<Operation>>& ops) {
         auto op = std::make_unique<LayoutLazyList>();
@@ -125,13 +128,17 @@ public:
         op->animationId = buf.declareId();
         op->count = buf.readNanId();
         op->extent = buf.readFloat();
-        op->minExtent = buf.readFloat();
         op->maxViewport = buf.readFloat();
+        op->maxRowExtent = buf.readFloat();
         op->flags = buf.readInt();
         op->kinds = buf.readNanId();
         int n = buf.readInt();
         if (n < 0 || n > 256) throw std::runtime_error("LAYOUT_LAZY_LIST: bad template count");
-        for (int i = 0; i < n; i++) op->templateIds.push_back(buf.readId());
+        for (int i = 0; i < n; i++) {
+            op->templateIds.push_back(buf.readId());
+            op->minExtents.push_back(buf.readFloat());
+            op->pools.push_back(buf.readInt());
+        }
         ops.push_back(std::move(op));
     }
 };
@@ -1117,10 +1124,10 @@ public:
     void apply(RemoteContext& context) override {}
     static void read(WireBuffer& buf, std::vector<std::unique_ptr<Operation>>& ops) {
         auto op = std::make_unique<AccessibilitySemantics>();
-        op->contentDescriptionId = buf.readInt();
+        op->contentDescriptionId = buf.readId();   // references: remapped in templates
         op->role = buf.readByte();
-        op->textId = buf.readInt();
-        op->stateDescriptionId = buf.readInt();
+        op->textId = buf.readId();
+        op->stateDescriptionId = buf.readId();
         op->mode = buf.readByte();
         op->enabled = buf.readBoolean();
         op->clickable = buf.readBoolean();
