@@ -84,21 +84,29 @@ public:
 };
 
 // ── LayoutLazyList (98) ─────────────────────────────────────────────────
-// An extension (kobento-mcp docs/LAZY_LIST.md): a list whose rows the player makes from one
-// Loom template. At load, expandLoom fills its empty content with K calls of the template, row
-// s getting its own index variable (and, with FLAG_BITMAP, its own bitmap id); the layout binds
-// each row to an item of the window the scroll offset shows and places it at index * extent.
+// An extension (kobento-mcp docs/LAZY_LIST.md): a list whose rows the player makes from Loom
+// templates, one per kind of item. At load, expandLoom fills its empty content with a pool of
+// calls per template, row s getting its own index variable (and, with FLAG_BITMAP, its own
+// bitmap id); the layout binds each row to an item of the window the scroll offset shows (of the
+// row's kind) and places it at the sum of the heights before it. With FLAG_WRAP rows take their
+// own height, kept per item; an item not measured yet counts as `extent`.
 class LayoutLazyList : public Operation {
 public:
     static constexpr int FLAG_BITMAP = 1;
+    static constexpr int FLAG_WRAP = 2;
     static constexpr int MARGIN_ROWS = 3;
     int componentId = 0, animationId = 0;
-    int templateId = 0;
-    float count = 0, extent = 56, maxViewport = 2000;   // count may be a NaN-encoded variable
+    float count = 0, extent = 56, minExtent = 56, maxViewport = 2000;   // count may be a variable
     int flags = 0;
-    // Per row: its index variable, bitmap id (FLAG_BITMAP) and the item it shows.
-    std::vector<int> indexVars, bitmapIds, itemOf;
-    int first = -1, shownCount = -1;
+    float kinds = 0;                    // a float list (NaN-encoded id); 0: every item is kind 0
+    std::vector<int> templateIds;
+    // Per row: its kind, index variable, bitmap id (FLAG_BITMAP) and the item it shows (-1: none).
+    std::vector<int> slotKind, indexVars, bitmapIds, itemOf;
+    std::vector<int> measuredItem;      // the item each row was last measured for
+    // Per item: its measured height (NaN until measured), and where items start (count + 1).
+    std::vector<float> heights;
+    std::vector<double> offsets{0.0};
+    bool offsetsDirty = true;
     int getOpComponentId() const override { return componentId; }
     void setOpComponentId(int v) override { componentId = v; }
 
@@ -108,18 +116,22 @@ public:
     bool isContainer() const override { return true; }
     void apply(RemoteContext& context) override;
 
-    /** The rows a viewport of maxViewport needs, plus the margin. */
+    /** The rows of one kind: enough for maxViewport at the smallest row, plus the margin. */
     int poolSize() const;
 
     static void read(WireBuffer& buf, std::vector<std::unique_ptr<Operation>>& ops) {
         auto op = std::make_unique<LayoutLazyList>();
         op->componentId = buf.declareId();
         op->animationId = buf.declareId();
-        op->templateId = buf.readId();
         op->count = buf.readNanId();
         op->extent = buf.readFloat();
+        op->minExtent = buf.readFloat();
         op->maxViewport = buf.readFloat();
         op->flags = buf.readInt();
+        op->kinds = buf.readNanId();
+        int n = buf.readInt();
+        if (n < 0 || n > 256) throw std::runtime_error("LAYOUT_LAZY_LIST: bad template count");
+        for (int i = 0; i < n; i++) op->templateIds.push_back(buf.readId());
         ops.push_back(std::move(op));
     }
 };

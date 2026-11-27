@@ -1,3 +1,4 @@
+#include <unordered_set>
 #include <set>
 #include "rccore/operations/LayoutOperations.h"
 #include "rccore/easing/CubicEasing.h"
@@ -1197,22 +1198,135 @@ static std::unordered_map<int, std::string> gFitBoxNeed;
 // ── Measure a layout manager (Box, Row, Column, etc.) ────────────────
 // Ported from Java LayoutManager.measure_v1_1_0()
 // ── LayoutLazyList helpers (docs/LAZY_LIST.md) ───────────────────────────
-static float lazyCount(const LayoutLazyList* l, RemoteContext& ctx) {
+static float lazyFinite(float v, float dflt) { return std::isfinite(v) ? v : dflt; }
+static float lazyExtent(const LayoutLazyList* l) { return std::max(1.0f, lazyFinite(l->extent, 56.0f)); }
+static float lazyMinExtent(const LayoutLazyList* l) { return std::max(1.0f, lazyFinite(l->minExtent, lazyExtent(l))); }
+static float lazyMaxViewport(const LayoutLazyList* l) { return std::max(1.0f, lazyFinite(l->maxViewport, 2000.0f)); }
+static int lazyCount(const LayoutLazyList* l, RemoteContext& ctx) {
     float n = std::floor(resolveVar(l->count, ctx));
-    return std::isfinite(n) ? std::max(0.0f, n) : 0.0f;
+    return std::isfinite(n) ? (int) std::max(0.0f, n) : 0;
 }
-static float lazyExtent(const LayoutLazyList* l) { return std::max(1.0f, l->extent); }
 
 int LayoutLazyList::poolSize() const {
-    float mv = std::isfinite(maxViewport) ? maxViewport : 2000.0f;
-    return std::max(1, (int) std::ceil(mv / std::max(1.0f, extent))) + MARGIN_ROWS;
+    return (int) std::ceil(lazyMaxViewport(this) / lazyMinExtent(this)) + MARGIN_ROWS;
 }
 
-/** Every row measured at the list's inner width and the row height. */
+/** Item i's kind: the kinds list's value at i (a template index), else 0. */
+static int lazyKindOf(const LayoutLazyList* l, RemoteContext& ctx, int i) {
+    if (l->templateIds.size() < 2 || l->kinds == 0.0f) return 0;
+    int id = std::isnan(l->kinds) ? Utils::idFromNan(l->kinds) : (int) l->kinds;
+    const std::vector<float>* list = ctx.getFloatList(id);
+    if (!list || i < 0 || i >= (int) list->size()) return 0;
+    int k = (int) std::lround((*list)[i]);
+    return k >= 0 && k < (int) l->templateIds.size() ? k : 0;
+}
+
+/** Where items start (count + 1 entries): running sums of their heights (the estimate until measured). */
+static const std::vector<double>& lazyOffsets(LayoutLazyList* l, int count) {
+    if ((int) l->heights.size() != count) {
+        l->heights.resize(count, std::nanf(""));
+        l->offsetsDirty = true;
+    }
+    if (l->offsetsDirty || (int) l->offsets.size() != count + 1) {
+        l->offsets.assign(count + 1, 0.0);
+        float e = lazyExtent(l);
+        bool wrap = (l->flags & LayoutLazyList::FLAG_WRAP) != 0;
+        for (int i = 0; i < count; i++) {
+            float h = wrap ? l->heights[i] : e;
+            l->offsets[i + 1] = l->offsets[i] + (std::isnan(h) ? e : h);
+        }
+        l->offsetsDirty = false;
+    }
+    return l->offsets;
+}
+
+/** The item at content position y (the last whose start is at or above it). */
+static int lazyItemAt(const std::vector<double>& offsets, int count, double y) {
+    int lo = 0, hi = count - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) / 2;
+        if (offsets[mid] <= y) lo = mid; else hi = mid - 1;
+    }
+    return std::max(0, lo);
+}
+
+/**
+ * Bind the rows to the window around [offset, offset + viewport]: a row keeps an item still in
+ * the window (of its kind), every other item of the window takes a free row of its kind, and
+ * rows left over show nothing. A row taking an item gets it written into its index variable.
+ */
+static bool lazyBind(LayoutLazyList* l, RemoteContext& ctx, double offset, double viewport) {
+    int count = lazyCount(l, ctx);
+    const auto& offsets = lazyOffsets(l, count);
+    int first = 0, last = -1;
+    if (count > 0) {
+        first = std::max(0, lazyItemAt(offsets, count, offset) - 1);
+        last = std::min(count - 1, lazyItemAt(offsets, count, offset + viewport) + 2);
+    }
+    std::unordered_set<int> taken;
+    std::vector<std::vector<int>> freeRows(l->templateIds.size());
+    for (int s = 0; s < (int) l->itemOf.size(); s++) {
+        int item = l->itemOf[s];
+        if (item >= first && item <= last && !taken.count(item) && lazyKindOf(l, ctx, item) == l->slotKind[s]) {
+            taken.insert(item);
+        } else {
+            freeRows[l->slotKind[s]].push_back(s);
+        }
+    }
+    std::vector<size_t> next(freeRows.size(), 0);
+    bool changed = false;
+    auto assign = [&](int s, int item) {
+        if (l->itemOf[s] == item) return;
+        changed = true;
+        l->itemOf[s] = item;
+        if (item >= 0) ctx.overrideFloat(l->indexVars[s], (float) item);
+    };
+    for (int i = first; i <= last; i++) {
+        if (taken.count(i)) continue;
+        int k = lazyKindOf(l, ctx, i);
+        if (next[k] >= freeRows[k].size()) continue;   // the pool of its kind is spent
+        assign(freeRows[k][next[k]++], i);
+    }
+    for (size_t k = 0; k < freeRows.size(); k++) {
+        for (size_t j = next[k]; j < freeRows[k].size(); j++) assign(freeRows[k][j], -1);
+    }
+    return changed;
+}
+
+/** Every row measured at the list's inner width: the row height, or (wrap) its own, kept per item. */
 static void measureLazyRows(LayoutState& ls, LayoutLazyList* list, PaintContext* pc,
                             RemoteContext& ctx, float w, MeasurePass& measure) {
     float e = lazyExtent(list);
-    for (auto* child : ls.layoutChildren) measureComponent(child, pc, ctx, w, w, e, e, measure);
+    bool wrap = (list->flags & LayoutLazyList::FLAG_WRAP) != 0;
+    int count = lazyCount(list, ctx);
+    lazyOffsets(list, count);   // sizes the height cache
+    if (list->itemOf.size() != list->indexVars.size()) {
+        list->itemOf.assign(list->indexVars.size(), -1);
+        lazyBind(list, ctx, 0.0, lazyMaxViewport(list));
+        sSawActiveAnim = true;   // measured before the rows' texts follow their items
+    }
+    if (list->measuredItem.size() != list->itemOf.size()) list->measuredItem.assign(list->itemOf.size(), -2);
+    int s = 0;
+    for (auto* child : ls.layoutChildren) {
+        int slot = s++;
+        int item = slot < (int) list->itemOf.size() ? list->itemOf[slot] : -1;
+        // A row that took another item measures afresh: its cached measure is the old item's
+        // (and GONE when it had none).
+        bool fresh = slot < (int) list->measuredItem.size() && list->measuredItem[slot] != item;
+        if (slot < (int) list->measuredItem.size()) list->measuredItem[slot] = item;
+        float maxH = wrap ? lazyMaxViewport(list) : e, minH = wrap ? 0.0f : e;
+        if (fresh) {
+            // ...and starts visible: the GONE it was given while it had no item is not its own.
+            if (item >= 0) measure.get(getComponentId(child)).visibility = VIS_VISIBLE;
+            measureComponentUncached(child, pc, ctx, w, w, minH, maxH, measure);
+        }
+        else measureComponent(child, pc, ctx, w, w, minH, maxH, measure);
+        if (!wrap) continue;
+        if (item >= 0 && item < count) {
+            float h = measure.get(getComponentId(child)).h;
+            if (!(list->heights[item] == h)) { list->heights[item] = h; list->offsetsDirty = true; }
+        }
+    }
 }
 
 static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext& ctx,
@@ -1507,8 +1621,9 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
         // LazyList: rows at the inner width and the row height; the content, every item.
         auto* list = static_cast<LayoutLazyList*>(op);
         measureLazyRows(ls, list, pc, ctx, insetMaxW, measure);
+        int n = lazyCount(list, ctx);
         wrapW = insetMaxW;
-        wrapH = lazyCount(list, ctx) * lazyExtent(list);
+        wrapH = (float) lazyOffsets(list, n)[n];
     } else {
         // Box/Canvas/FitBox: children overlaid
         // Create a pseudo parent measure for LayoutCompute
@@ -1559,8 +1674,9 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
         if (oc == 98) {
             auto* list = static_cast<LayoutLazyList*>(op);
             measureLazyRows(ls, list, pc, ctx, hostW, measure);
+            int n = lazyCount(list, ctx);
             contentW = hostW;
-            contentH = lazyCount(list, ctx) * lazyExtent(list);
+            contentH = (float) lazyOffsets(list, n)[n];
         } else if (oc == 203 || oc == 230) {
             // Row: sum widths
             for (auto* child : ls.layoutChildren) {
@@ -1856,38 +1972,30 @@ static void layoutManager(Operation* op, RemoteContext& ctx, MeasurePass& measur
     auto* pc = ctx.getPaintContext();
 
     if (oc == 98) {
-        // LazyList: bind each row to an item of the window the scroll offset shows (row s
-        // keeps its item while it stays in the window), and place it at index * extent.
+        // LazyList: bind the rows to the window the scroll offset shows, and place each at the
+        // heights before its item.
         auto* list = static_cast<LayoutLazyList*>(op);
-        int k = (int) list->indexVars.size();
-        int count = (int) lazyCount(list, ctx);
-        float e = lazyExtent(list);
         float offset = 0;
         if (ls.hasScroll) {
             offset = Utils::isVariable(ls.scrollPosition) || !ls.scrollOp
                 ? resolveVar(ls.scrollPosition, ctx)
                 : static_cast<ModifierScroll*>(ls.scrollOp)->scrollOffset;
         }
-        int first = std::max(0, std::min((int) std::floor(std::max(0.0f, offset) / e) - 1, count - k));
-        if (k > 0 && (first != list->first || count != list->shownCount)) {
-            for (int s = 0; s < k; s++) {
-                int index = first + (((s - first) % k) + k) % k;
-                if (list->itemOf[s] == index) continue;
-                list->itemOf[s] = index;
-                ctx.overrideFloat(list->indexVars[s], (float) index);
-            }
-            list->first = first;
-            list->shownCount = count;
-        }
+        // Rows that took new items were measured with what they showed before (their texts follow
+        // the new index when they paint): lay out once more, as for a running animation.
+        if (lazyBind(list, ctx, std::max(0.0f, offset), selfH > 0 ? selfH : lazyMaxViewport(list)))
+            sSawActiveAnim = true;
+        int count = lazyCount(list, ctx);
+        const auto& offsets = lazyOffsets(list, count);
         auto* doc = ctx.getDocument();
         int s = 0;
         for (auto* child : ls.layoutChildren) {
-            int index = s < k ? list->itemOf[s] : -1;
+            int item = s < (int) list->itemOf.size() ? list->itemOf[s] : -1;
             s++;
             auto& cm = measure.get(getComponentId(child));
             cm.x = ls.paddingLeft;
-            cm.y = ls.paddingTop + index * e;
-            if (index < 0 || index >= count) cm.visibility = VIS_GONE;
+            cm.y = ls.paddingTop + (item >= 0 && item < count ? (float) offsets[item] : 0.0f);
+            if (item < 0 || item >= count) cm.visibility = VIS_GONE;
             // A recycled row jumps to its new place: no layout animation from where it was.
             if (doc) doc->animStore().erase(getComponentId(child));
             layoutComponent(child, ctx, measure);

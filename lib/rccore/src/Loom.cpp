@@ -175,24 +175,28 @@ public:
                     op->mChildren.clear();
                     OpList expanded;
                     expand(children, expanded, ctx, blocks, depth);
+                    list->slotKind.clear();
                     list->indexVars.clear();
                     list->bitmapIds.clear();
                     for (auto& child : expanded) {
                         if (child->opcode() == 201 && list->indexVars.empty()) {   // LAYOUT_CONTENT
                             OpList rows;
-                            for (int s = 0, k = list->poolSize(); s < k; s++) {
-                                auto call = std::make_unique<PatternInflation>();
-                                call->patternId = list->templateId;
-                                int indexVar = mIds.getNextId();
-                                call->argIds.push_back(indexVar);
-                                list->indexVars.push_back(indexVar);
-                                if (list->flags & LayoutLazyList::FLAG_BITMAP) {
-                                    int bitmapId = mIds.getNextId();
-                                    call->argIds.push_back(bitmapId);
-                                    list->bitmapIds.push_back(bitmapId);
+                            for (int kind = 0; kind < (int) list->templateIds.size(); kind++) {
+                                for (int s = 0, k = list->poolSize(); s < k; s++) {
+                                    auto call = std::make_unique<PatternInflation>();
+                                    call->patternId = list->templateIds[kind];
+                                    int indexVar = mIds.getNextId();
+                                    call->argIds.push_back(indexVar);
+                                    list->indexVars.push_back(indexVar);
+                                    list->slotKind.push_back(kind);
+                                    if (list->flags & LayoutLazyList::FLAG_BITMAP) {
+                                        int bitmapId = mIds.getNextId();
+                                        call->argIds.push_back(bitmapId);
+                                        list->bitmapIds.push_back(bitmapId);
+                                    }
+                                    std::unique_ptr<Operation> callOp = std::move(call);
+                                    expandCall(callOp, rows, ctx, depth);
                                 }
-                                std::unique_ptr<Operation> callOp = std::move(call);
-                                expandCall(callOp, rows, ctx, depth);
                             }
                             for (auto& r : rows) child->addChild(std::move(r));
                         }
