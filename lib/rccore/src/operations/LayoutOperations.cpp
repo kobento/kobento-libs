@@ -1283,6 +1283,13 @@ static bool lazyBind(LayoutLazyList* l, RemoteContext& ctx, double offset, doubl
         changed = true;
         l->itemOf[s] = item;
         if (item >= 0) ctx.overrideFloat(l->indexVars[s], (float) item);
+        // The row's bitmap, from the host (the old item's stays until replaced: the row draws
+        // nothing while it has no item).
+        if (item >= 0 && s < (int) l->bitmapIds.size() && ctx.lazyListBitmapHost) {
+            RemoteContext::LazyListBitmap bmp;
+            if (ctx.lazyListBitmapHost(l->componentId, item, 0, 0, bmp))
+                ctx.loadBitmap(l->bitmapIds[s], bmp.widthAndType, bmp.heightAndEncoding, bmp.data);
+        }
     };
     for (int i = first; i <= last; i++) {
         if (taken.count(i)) continue;
@@ -1294,6 +1301,25 @@ static bool lazyBind(LayoutLazyList* l, RemoteContext& ctx, double offset, doubl
         for (size_t j = next[k]; j < freeRows[k].size(); j++) assign(freeRows[k][j], -1);
     }
     return changed;
+}
+
+/** The list's scroll offset (as its paint reads it). */
+static float lazyScrollOffset(LayoutState& ls, RemoteContext& ctx) {
+    if (!ls.hasScroll) return 0;
+    float offset = Utils::isVariable(ls.scrollPosition) || !ls.scrollOp
+        ? resolveVar(ls.scrollPosition, ctx)
+        : static_cast<ModifierScroll*>(ls.scrollOp)->scrollOffset;
+    return std::max(0.0f, offset);
+}
+
+/** Scroll the list by delta at once: its touch expression's value, or the modifier's own offset. */
+static void lazyShiftScroll(LayoutState& ls, RemoteContext& ctx, float delta) {
+    if (!ls.hasScroll || !ls.scrollOp || delta == 0) return;
+    auto* so = static_cast<ModifierScroll*>(ls.scrollOp);
+    for (auto& child : so->mChildren) {
+        if (child->opcode() == 157) static_cast<TouchExpressionOp*>(child.get())->shiftBy(ctx, delta);
+    }
+    so->scrollOffset += delta;
 }
 
 /** Every row measured at the list's inner width: the row height, or (wrap) its own, kept per item. */
@@ -1309,6 +1335,11 @@ static void measureLazyRows(LayoutState& ls, LayoutLazyList* list, PaintContext*
         sSawActiveAnim = true;   // measured before the rows' texts follow their items
     }
     if (list->measuredItem.size() != list->itemOf.size()) list->measuredItem.assign(list->itemOf.size(), -2);
+    // Wrapped rows: measuring them moves the items after them. The first item on screen stays
+    // where it was: the scroll moves by as much, so nothing on screen jumps.
+    float offset = wrap ? lazyScrollOffset(ls, ctx) : 0;
+    int anchor = offset > 0 && count > 0 ? lazyItemAt(lazyOffsets(list, count), count, offset) : -1;
+    double anchorY = anchor >= 0 ? lazyOffsets(list, count)[anchor] : 0;
     int s = 0;
     for (auto* child : ls.layoutChildren) {
         int slot = s++;
@@ -1330,6 +1361,10 @@ static void measureLazyRows(LayoutState& ls, LayoutLazyList* list, PaintContext*
             float h = measure.get(getComponentId(child)).h;
             if (!(list->heights[item] == h)) { list->heights[item] = h; list->offsetsDirty = true; }
         }
+    }
+    if (anchor > 0) {
+        float delta = (float) (lazyOffsets(list, count)[anchor] - anchorY);
+        if (delta != 0) lazyShiftScroll(ls, ctx, delta);
     }
 }
 
@@ -1987,8 +2022,11 @@ static void layoutManager(Operation* op, RemoteContext& ctx, MeasurePass& measur
         }
         // Rows that took new items were measured with what they showed before (their texts follow
         // the new index when they paint): lay out once more, as for a running animation.
-        if (lazyBind(list, ctx, std::max(0.0f, offset), selfH > 0 ? selfH : lazyMaxViewport(list)))
+        if (lazyBind(list, ctx, std::max(0.0f, offset), selfH > 0 ? selfH : lazyMaxViewport(list))) {
             sSawActiveAnim = true;
+            // The rows that took new items measure now, so the window doesn't follow a frame late.
+            measureLazyRows(ls, list, pc, ctx, selfW, measure);
+        }
         int count = lazyCount(list, ctx);
         const auto& offsets = lazyOffsets(list, count);
         auto* doc = ctx.getDocument();

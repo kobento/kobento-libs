@@ -810,7 +810,7 @@ void TouchExpressionOp::apply(RemoteContext& context) {
     // Path 2: easing to stop after touch-up
     if (mEasingToStop) {
         float time = context.getAnimationTime() - mTouchUpTime;
-        float value = mEasyTouch.getPos(time);
+        float value = mEasyTouch.getPos(time) + mEaseShift;
         mCurrentValue = value;
         if (mWrapMode) {
             value = wrap(value);
@@ -941,6 +941,7 @@ void TouchExpressionOp::touchUp(RemoteContext& context, float x, float y,
     float dest = getStopPosition(value, slope);
     float time = std::min(2.0f, mMaxTime * std::abs(dest - value) / (2.0f * mMaxVelocity));
     mEasyTouch.config(value, dest, slope, time, mMaxAcceleration, mMaxVelocity);
+    mEaseShift = 0;
     mEasingToStop = true;
     context.needsRepaint();
 }
@@ -2032,3 +2033,14 @@ void TimeAttributeOp::apply(RemoteContext& context) {
 }
 
 } // namespace rccore
+
+void rccore::TouchExpressionOp::shiftBy(rccore::RemoteContext& context, float delta) {
+    if (delta == 0) return;
+    float current = std::isnan(mCurrentValue) ? context.getFloat(id) : mCurrentValue;
+    mUnmodified = false;
+    mCurrentValue = current + delta;
+    mValueAtDown += delta;
+    mEaseShift += delta;
+    context.loadFloat(id, mWrapMode ? wrap(mCurrentValue) : mCurrentValue);
+    context.needsRepaint();
+}

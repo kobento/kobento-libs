@@ -313,6 +313,15 @@ public:
     void loadBitmap(int imageId, int widthAndType, int heightAndEncoding,
                     const std::vector<uint8_t>& data);
 
+    /** A bitmap a host gives a lazy list's row: loadBitmap's fields. */
+    struct LazyListBitmap { int widthAndType = 0, heightAndEncoding = 0; std::vector<uint8_t> data; };
+    /**
+     * The host behind lazy lists' row bitmaps: (listId, index, width, height, out) fills out and
+     * returns true, or returns false for no image. width and height are 0: this player does not
+     * track the size a row draws its bitmap at, so the host picks one.
+     */
+    std::function<bool(int listId, int index, int width, int height, LazyListBitmap& out)> lazyListBitmapHost;
+
     // Bitmap dimension lookup (populated during loadBitmap)
     struct BitmapDim { int width = 0, height = 0; };
     const BitmapDim* getBitmapDim(int imageId) const {

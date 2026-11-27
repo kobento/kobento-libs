@@ -408,6 +408,10 @@ public:
     float mMaxAcceleration = 5.0f;
     float mMaxVelocity = 7.0f;
     VelocityEasing mEasyTouch;
+    float mEaseShift = 0;          // added to the easing's position: a shift (shiftBy) mid-fling
+    /** Move the value by delta wherever it is (resting, dragged, easing), as if it had always
+     *  been there: a lazy list keeps what is on screen still when items above change height. */
+    void shiftBy(RemoteContext& context, float delta);
 
     // TouchExpression.updateBounds under FIX_TOUCH_EVENT: the owning component's box in its own
     // coordinates, set by the touch walk. Outside a component they stay 0, as in the reference.
