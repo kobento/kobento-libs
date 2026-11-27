@@ -166,6 +166,42 @@ public:
                     break;
                 }
                 case OP_MACRO_CALL: expandCall(op, out, ctx, depth); break;
+                case 98: {
+                    // LAYOUT_LAZY_LIST (docs/LAZY_LIST.md): its own children expand as any
+                    // container's; its content (empty in the document) takes K calls of the
+                    // template, row s passing its own index variable (and bitmap id).
+                    auto* list = static_cast<LayoutLazyList*>(op.get());
+                    OpList children = std::move(op->mChildren);
+                    op->mChildren.clear();
+                    OpList expanded;
+                    expand(children, expanded, ctx, blocks, depth);
+                    list->indexVars.clear();
+                    list->bitmapIds.clear();
+                    for (auto& child : expanded) {
+                        if (child->opcode() == 201 && list->indexVars.empty()) {   // LAYOUT_CONTENT
+                            OpList rows;
+                            for (int s = 0, k = list->poolSize(); s < k; s++) {
+                                auto call = std::make_unique<PatternInflation>();
+                                call->patternId = list->templateId;
+                                int indexVar = mIds.getNextId();
+                                call->argIds.push_back(indexVar);
+                                list->indexVars.push_back(indexVar);
+                                if (list->flags & LayoutLazyList::FLAG_BITMAP) {
+                                    int bitmapId = mIds.getNextId();
+                                    call->argIds.push_back(bitmapId);
+                                    list->bitmapIds.push_back(bitmapId);
+                                }
+                                std::unique_ptr<Operation> callOp = std::move(call);
+                                expandCall(callOp, rows, ctx, depth);
+                            }
+                            for (auto& r : rows) child->addChild(std::move(r));
+                        }
+                    }
+                    list->itemOf.assign(list->indexVars.size(), -1);
+                    op->mChildren = std::move(expanded);
+                    out.push_back(std::move(op));
+                    break;
+                }
                 case OP_MACRO_ARGUMENT: {
                     auto* arg = static_cast<PatternArgument*>(op.get());
                     auto it = blocks.find(arg->paramIndex);

@@ -98,6 +98,7 @@ public:
     // Declared so the stub readers can be registered: see StubOperations.h.
     static constexpr int DRAW_BITMAP_FONT_TEXT_RUN_ON_PATH = 49;
     static constexpr int LAYOUT_CUSTOM = 93;
+    static constexpr int LAYOUT_LAZY_LIST = 98;   // extension (docs/LAZY_LIST.md)
     static constexpr int PLAY_SOUND = 141;
     static constexpr int FUNCTION_CALL = 166;
     static constexpr int FUNCTION_DEFINE = 168;

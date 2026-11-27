@@ -83,6 +83,47 @@ public:
     }
 };
 
+// ── LayoutLazyList (98) ─────────────────────────────────────────────────
+// An extension (kobento-mcp docs/LAZY_LIST.md): a list whose rows the player makes from one
+// Loom template. At load, expandLoom fills its empty content with K calls of the template, row
+// s getting its own index variable (and, with FLAG_BITMAP, its own bitmap id); the layout binds
+// each row to an item of the window the scroll offset shows and places it at index * extent.
+class LayoutLazyList : public Operation {
+public:
+    static constexpr int FLAG_BITMAP = 1;
+    static constexpr int MARGIN_ROWS = 3;
+    int componentId = 0, animationId = 0;
+    int templateId = 0;
+    float count = 0, extent = 56, maxViewport = 2000;   // count may be a NaN-encoded variable
+    int flags = 0;
+    // Per row: its index variable, bitmap id (FLAG_BITMAP) and the item it shows.
+    std::vector<int> indexVars, bitmapIds, itemOf;
+    int first = -1, shownCount = -1;
+    int getOpComponentId() const override { return componentId; }
+    void setOpComponentId(int v) override { componentId = v; }
+
+    std::string name() const override { return "LAYOUT_LAZY_LIST"; }
+    int opcode() const override { return 98; }
+    std::vector<Field> fields() const override { return {}; }
+    bool isContainer() const override { return true; }
+    void apply(RemoteContext& context) override;
+
+    /** The rows a viewport of maxViewport needs, plus the margin. */
+    int poolSize() const;
+
+    static void read(WireBuffer& buf, std::vector<std::unique_ptr<Operation>>& ops) {
+        auto op = std::make_unique<LayoutLazyList>();
+        op->componentId = buf.declareId();
+        op->animationId = buf.declareId();
+        op->templateId = buf.readId();
+        op->count = buf.readNanId();
+        op->extent = buf.readFloat();
+        op->maxViewport = buf.readFloat();
+        op->flags = buf.readInt();
+        ops.push_back(std::move(op));
+    }
+};
+
 // ── LayoutTextInput (60) ────────────────────────────────────────────────
 // TextInputLayout (androidx 7f6f9150bc8): a box (start/top) whose content shows a string the
 // user can edit. The ids are followed by a sparse attribute list: a short count, then byte id /

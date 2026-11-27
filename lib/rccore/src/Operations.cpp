@@ -166,6 +166,7 @@ void Operations::init() {
     registerReader(LAYOUT_ROOT, "LAYOUT_ROOT", LayoutRoot::read);
     registerReader(LAYOUT_COMPONENT_CONTENT, "LayoutComponentContent", LayoutComponentContent::read);
     registerReader(LAYOUT_BOX, "LAYOUT_BOX", LayoutBox::read);
+    registerReader(LAYOUT_LAZY_LIST, "LAYOUT_LAZY_LIST", LayoutLazyList::read);
     registerReader(LAYOUT_ROW, "LAYOUT_ROW", LayoutRow::read);
     registerReader(LAYOUT_COLUMN, "LAYOUT_COLUMN", LayoutColumn::read);
     registerReader(LAYOUT_CANVAS, "LAYOUT_CANVAS", LayoutCanvas::read);

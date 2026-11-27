@@ -322,7 +322,8 @@ static bool isLayoutComponent(const Operation* op) {
     return oc == 200 || oc == 202 || oc == 203 || oc == 204 || oc == 205 ||
            oc == 207 || oc == 208 || oc == 217 || oc == 239 || oc == 240 ||
            oc == 176 || oc == 230 || oc == 233 || oc == 234 || oc == 93 ||
-           oc == 60;   // LAYOUT_TEXT_INPUT, a box
+           oc == 60 ||   // LAYOUT_TEXT_INPUT, a box
+           oc == 98;     // LAYOUT_LAZY_LIST
 }
 
 static bool isContentWrapper(const Operation* op) {
@@ -881,6 +882,7 @@ static int getComponentId(const Operation* op) {
     switch (op->opcode()) {
         case 200: return static_cast<const LayoutRoot*>(op)->componentId;
         case 202: return static_cast<const LayoutBox*>(op)->componentId;
+        case 98: return static_cast<const LayoutLazyList*>(op)->componentId;
         case 60: return static_cast<const LayoutTextInput*>(op)->componentId;
         case 203: return static_cast<const LayoutRow*>(op)->componentId;
         case 204: return static_cast<const LayoutColumn*>(op)->componentId;
@@ -1194,6 +1196,25 @@ static std::unordered_map<int, std::string> gFitBoxNeed;
 
 // ── Measure a layout manager (Box, Row, Column, etc.) ────────────────
 // Ported from Java LayoutManager.measure_v1_1_0()
+// ── LayoutLazyList helpers (docs/LAZY_LIST.md) ───────────────────────────
+static float lazyCount(const LayoutLazyList* l, RemoteContext& ctx) {
+    float n = std::floor(resolveVar(l->count, ctx));
+    return std::isfinite(n) ? std::max(0.0f, n) : 0.0f;
+}
+static float lazyExtent(const LayoutLazyList* l) { return std::max(1.0f, l->extent); }
+
+int LayoutLazyList::poolSize() const {
+    float mv = std::isfinite(maxViewport) ? maxViewport : 2000.0f;
+    return std::max(1, (int) std::ceil(mv / std::max(1.0f, extent))) + MARGIN_ROWS;
+}
+
+/** Every row measured at the list's inner width and the row height. */
+static void measureLazyRows(LayoutState& ls, LayoutLazyList* list, PaintContext* pc,
+                            RemoteContext& ctx, float w, MeasurePass& measure) {
+    float e = lazyExtent(list);
+    for (auto* child : ls.layoutChildren) measureComponent(child, pc, ctx, w, w, e, e, measure);
+}
+
 static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext& ctx,
                                  float minW, float maxW, float minH, float maxH,
                                  MeasurePass& measure) {
@@ -1482,6 +1503,12 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
             }
         }
         if (visibleCount > 1) wrapH += spacedBy * (visibleCount - 1);
+    } else if (oc == 98) {
+        // LazyList: rows at the inner width and the row height; the content, every item.
+        auto* list = static_cast<LayoutLazyList*>(op);
+        measureLazyRows(ls, list, pc, ctx, insetMaxW, measure);
+        wrapW = insetMaxW;
+        wrapH = lazyCount(list, ctx) * lazyExtent(list);
     } else {
         // Box/Canvas/FitBox: children overlaid
         // Create a pseudo parent measure for LayoutCompute
@@ -1529,7 +1556,12 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
         float unboundH = isVertical ? 1e9f : hostH;
 
         float contentW = 0, contentH = 0;
-        if (oc == 203 || oc == 230) {
+        if (oc == 98) {
+            auto* list = static_cast<LayoutLazyList*>(op);
+            measureLazyRows(ls, list, pc, ctx, hostW, measure);
+            contentW = hostW;
+            contentH = lazyCount(list, ctx) * lazyExtent(list);
+        } else if (oc == 203 || oc == 230) {
             // Row: sum widths
             for (auto* child : ls.layoutChildren) {
                 measureComponent(child, pc, ctx, 0, unboundW, 0, unboundH, measure);
@@ -1581,7 +1613,9 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
         }
 
         // Re-measure children with final container dimensions (matching TS computeSize)
-        if (oc == 203 || oc == 230) {
+        if (oc == 98) {
+            measureLazyRows(ls, static_cast<LayoutLazyList*>(op), pc, ctx, childMaxW, measure);
+        } else if (oc == 203 || oc == 230) {
             if (oc == 230) {
                 measureCollapsibleChildren(ls, pc, ctx, measure, 0, childMaxW, childMaxH,
                                            measuredW, measuredH, hasHWrap, hasVWrap);
@@ -1821,7 +1855,44 @@ static void layoutManager(Operation* op, RemoteContext& ctx, MeasurePass& measur
 
     auto* pc = ctx.getPaintContext();
 
-    if (oc == 240) {
+    if (oc == 98) {
+        // LazyList: bind each row to an item of the window the scroll offset shows (row s
+        // keeps its item while it stays in the window), and place it at index * extent.
+        auto* list = static_cast<LayoutLazyList*>(op);
+        int k = (int) list->indexVars.size();
+        int count = (int) lazyCount(list, ctx);
+        float e = lazyExtent(list);
+        float offset = 0;
+        if (ls.hasScroll) {
+            offset = Utils::isVariable(ls.scrollPosition) || !ls.scrollOp
+                ? resolveVar(ls.scrollPosition, ctx)
+                : static_cast<ModifierScroll*>(ls.scrollOp)->scrollOffset;
+        }
+        int first = std::max(0, std::min((int) std::floor(std::max(0.0f, offset) / e) - 1, count - k));
+        if (k > 0 && (first != list->first || count != list->shownCount)) {
+            for (int s = 0; s < k; s++) {
+                int index = first + (((s - first) % k) + k) % k;
+                if (list->itemOf[s] == index) continue;
+                list->itemOf[s] = index;
+                ctx.overrideFloat(list->indexVars[s], (float) index);
+            }
+            list->first = first;
+            list->shownCount = count;
+        }
+        auto* doc = ctx.getDocument();
+        int s = 0;
+        for (auto* child : ls.layoutChildren) {
+            int index = s < k ? list->itemOf[s] : -1;
+            s++;
+            auto& cm = measure.get(getComponentId(child));
+            cm.x = ls.paddingLeft;
+            cm.y = ls.paddingTop + index * e;
+            if (index < 0 || index >= count) cm.visibility = VIS_GONE;
+            // A recycled row jumps to its new place: no layout animation from where it was.
+            if (doc) doc->animStore().erase(getComponentId(child));
+            layoutComponent(child, ctx, measure);
+        }
+    } else if (oc == 240) {
         // FlowLayout: position children in wrapped rows
         int hPos = static_cast<LayoutFlow*>(op)->horizontal;
         int vPos = static_cast<LayoutFlow*>(op)->vertical;
@@ -2328,6 +2399,7 @@ static void layoutManager(Operation* op, RemoteContext& ctx, MeasurePass& measur
 static int getOpAnimationId(const Operation* op) {
     switch (op->opcode()) {
         case 202: return static_cast<const LayoutBox*>(op)->animationId;
+        case 98: return static_cast<const LayoutLazyList*>(op)->animationId;
         case 60: return static_cast<const LayoutTextInput*>(op)->animationId;
         case 203: return static_cast<const LayoutRow*>(op)->animationId;
         case 204: return static_cast<const LayoutColumn*>(op)->animationId;
@@ -4215,6 +4287,10 @@ void LayoutComponentContent::apply(RemoteContext& context) {
 }
 
 void LayoutBox::apply(RemoteContext& context) {
+    applyChildrenWithUpdate(mChildren, context);
+}
+
+void LayoutLazyList::apply(RemoteContext& context) {
     applyChildrenWithUpdate(mChildren, context);
 }
 
