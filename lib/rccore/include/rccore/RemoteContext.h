@@ -91,6 +91,9 @@ public:
     // 1 pixels, 2 dp (layout dimensions, padding, spacing, borders, clips, offsets and
     // constant font sizes are multiplied by mDensity). Copied in by CoreDocument.
     int mDensityBehavior = 0;
+    // The document's measure version (CoreDocument.getMeasureVersion, FEATURE_MEASURE_VERSION):
+    // 5 and above lay out with COMPOSITIONAL_MEASURE, below with the earlier policies.
+    int mMeasureVersion = 5;
 
     // Paint context
     void setPaintContext(PaintContext* pc) { mPaintContext = pc; }
@@ -361,6 +364,9 @@ public:
     // own corner. visible: false for GONE / INVISIBLE, which take no clicks.
     struct ComponentDim {
         float w = 0, h = 0, x = 0, y = 0, padX = 0, padY = 0; bool visible = true;
+        // The component's own visibility from its last layout (0 gone, 1 visible, 2 invisible),
+        // as the reference's Component.mVisibility; -1 until it is laid out.
+        int layoutVisibility = -1;
         // A canvas content's position in the document (getLocationInWindow), recorded by
         // the paint pass: ancestors' positions, paddings and scrolls included.
         float rootX = 0, rootY = 0; bool hasRoot = false;
@@ -372,6 +378,9 @@ public:
     void setComponentDimension(int componentId, float w, float h, float x = 0, float y = 0) {
         auto& d = mComponentDims[componentId];
         d.w = w; d.h = h; d.x = x; d.y = y;
+    }
+    void setComponentLayoutVisibility(int componentId, int visibility) {
+        mComponentDims[componentId].layoutVisibility = visibility;
     }
     void setComponentContent(int componentId, float padX, float padY, bool visible) {
         auto& d = mComponentDims[componentId];

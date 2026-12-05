@@ -37,6 +37,18 @@ constexpr int POS_SPACE_AROUND = 8;
 constexpr int VIS_GONE = 0;
 constexpr int VIS_VISIBLE = 1;
 constexpr int VIS_INVISIBLE = 2;
+// Component.Visibility overrides, set on top of the base value by a parent under
+// COMPOSITIONAL_MEASURE (a collapsible or fitBox dropping a child): they win over it.
+constexpr int VIS_OVERRIDE_GONE = 16;
+constexpr int VIS_OVERRIDE_VISIBLE = 32;
+constexpr int VIS_OVERRIDE_INVISIBLE = 64;
+// Component.Visibility.isGone / isVisible / isInvisible / clearOverride.
+inline bool visIsGone(int v) { return (v >> 4) > 0 ? (v & VIS_OVERRIDE_GONE) != 0 : v == VIS_GONE; }
+inline bool visIsVisible(int v) { return (v >> 4) > 0 ? (v & VIS_OVERRIDE_VISIBLE) != 0 : v == VIS_VISIBLE; }
+inline bool visIsInvisible(int v) { return (v >> 4) > 0 ? (v & VIS_OVERRIDE_INVISIBLE) != 0 : v == VIS_INVISIBLE; }
+inline int visClearOverride(int v) { return v & 15; }
+// The value a component shows: its override if it has one, else its own.
+inline int visEffective(int v) { return visIsGone(v) ? VIS_GONE : visIsInvisible(v) ? VIS_INVISIBLE : visIsVisible(v) ? VIS_VISIBLE : (v & 15); }
 
 // ── ComponentMeasure ─────────────────────────────────────────────────
 struct ComponentMeasure {
@@ -64,20 +76,34 @@ struct ComponentMeasure {
     // same pass with the same constraints, or with this measured size as the fixed size on
     // one axis, can keep the result.
     uint64_t cachePass = 0;
+    uint64_t measuredPass = 0;   // the last pass that measured it (MeasurePass.contains)
     float cMinW = -1, cMaxW = -1, cMinH = -1, cMaxH = -1;
     void setCachedConstraints(uint64_t pass, float minW, float maxW, float minH, float maxH) {
         cachePass = pass; cMinW = minW; cMaxW = maxW; cMinH = minH; cMaxH = maxH;
     }
-    bool hasCachedConstraints(uint64_t pass, float minW, float maxW, float minH, float maxH) const {
+    bool hasCachedConstraints(uint64_t pass, float minW, float maxW, float minH, float maxH,
+                              bool allowLoose = true) const {
         if (cachePass != pass) return false;
         if (cMinW == minW && cMaxW == maxW && cMinH == minH && cMaxH == maxH) return true;   // exact
+        // COMPOSITIONAL_MEASURE requires exact constraint equality (allowLooseConstraintCache).
+        if (!allowLoose) return false;
         if (cMinW == minW && cMaxW == maxW && minH == h && maxH == h) return true;           // vertical positioning pass
         if (cMinH == minH && cMaxH == maxH && minW == w && maxW == w) return true;           // horizontal positioning pass
         return false;
     }
 
-    bool isGone() const { return visibility == VIS_GONE; }
-    bool isVisible() const { return visibility == VIS_VISIBLE; }
+    // COMPOSITIONAL_MEASURE: the component hid itself in its last measure (a collapsible none
+    // of whose children fit, a fitBox none of whose children fit): ComponentMeasure.mSelfHidden.
+    bool selfHidden = false;
+
+    bool isGone() const { return visIsGone(visibility); }
+    bool isVisible() const { return visIsVisible(visibility); }
+    bool isInvisible() const { return visIsInvisible(visibility); }
+    // ComponentMeasure.clearVisibilityOverride / addVisibilityOverride.
+    void clearVisibilityOverride() { visibility = visClearOverride(visibility); }
+    void addVisibilityOverride(int ov) { visibility = visClearOverride(visibility) | (ov & ~15); }
+    // ComponentMeasure.clearCache.
+    void clearCache() { cachePass = 0; }
 
     bool sameBounds(const ComponentMeasure& o) const {
         return x == o.x && y == o.y && w == o.w && h == o.h && visibility == o.visibility;
@@ -221,6 +247,7 @@ struct LayoutState {
     // mixed-style text on a common baseline (see getAlignByValue).
     float textBaseline = 0;
     bool hasTextBaseline = false;
+    float textAscent = 0;   // the text's ascent alone (CoreText.mBaseline), padding left out
 
     // The modifiers that paint or move the canvas, in list order (padding, background,
     // border, clip, rounded clip, offset, ripple). ComponentModifiers.paint walks them in
@@ -236,6 +263,18 @@ struct LayoutState {
     // its width modifier says (a fillMaxWidth text is as wide as its words, not its parent).
     float lastTextW = 0, lastTextH = 0;
     float autoFontSize = -1;   // CoreText autosize: the size measure chose (paint uses it)
+
+    // ── COMPOSITIONAL_MEASURE (measure policy 5) ──
+    // The component's modifiers in declaration order (ComponentModifiers.mList), and its first
+    // width / height modifier (LayoutComponent.mWidthModifier / mHeightModifier).
+    std::vector<Operation*> mods;
+    Operation* firstWidthMod = nullptr;
+    Operation* firstHeightMod = nullptr;
+    // ComponentModifiers' layout frames: [originX, originY, width, height] per modifier, and the
+    // inner content frame, set by the compositional measure (hasFrames).
+    std::vector<float> frames;
+    bool hasFrames = false;
+    float contentOX = 0, contentOY = 0, contentW = 0, contentH = 0;
 
     bool inflated = false;
 };
@@ -270,6 +309,17 @@ struct LayoutOverflowCounts {
     int hidden = 0;
     std::vector<std::string> hiddenExamples;     // "LAYOUT_COLUMN#-9 in LAYOUT_COLUMN#-5 (1 of 3 like it hidden)"
 };
+// COMPOSITIONAL_MEASURE hit testing: whether the component was laid out with modifier frames;
+// a modifier's live frame [x, y, w, h] in the component's own coordinates (its offsets before
+// it included: ComponentModifiers.getModifierLiveOrigin); whether a component-local point is in
+// an interactive modifier's frame (ComponentModifiers.containsInteractiveFrame).
+bool layoutHasModifierFrames(RemoteContext& ctx, const Operation* component);
+// The component's evaluated z-index (LayoutComponent.getZIndex); false when it has none.
+bool layoutZIndex(RemoteContext& ctx, const Operation* component, float& z);
+bool layoutModifierFrame(RemoteContext& ctx, const Operation* component, const Operation* modifier,
+                         float frame[4]);
+bool layoutContainsInteractiveFrame(RemoteContext& ctx, const Operation* component, float lx, float ly);
+
 LayoutOverflowCounts layoutOverflowCounts();
 void resetLayoutOverflowCounts();
 

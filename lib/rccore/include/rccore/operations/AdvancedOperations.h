@@ -1465,8 +1465,14 @@ public:
         }
     }
 
+    /** Test hook (the conformance driver): keep the particles as they are instead of seeding
+     *  them again on the next paints, so a sequence of frames is a sequence of simulation steps,
+     *  as the conformance corpus records particle systems. */
+    bool mHoldSeed = false;
+
     void apply(RemoteContext& context) override {
         if (context.getMode() != ContextMode::PAINT) return;
+        if (mHoldSeed) return;
         // Every paint initialises the particles again, as the reference does
         // (ParticlesCreate.paint). A system that persists is created in an impulse,
         // which applies it once when its window opens, and moved in the impulse's

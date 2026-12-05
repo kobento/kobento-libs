@@ -105,6 +105,11 @@ public:
                            float left, float top, float right, float bottom) override;
     void restoreLayer() override;
     void applyTypefaceByName(const std::string& family, int weight, bool italic) override;
+
+    /** Test hook: every text run in this process drawn in the font at `path`, whatever family a
+     *  document names (the conformance corpus pins its own font, Ahem). False when the file does
+     *  not load. Call before creating any paint context. */
+    static bool forceTypefaceFromFile(const char* path);
     void matrixScale(float sx, float sy, float cx, float cy) override;
     void matrixTranslate(float dx, float dy) override;
     void matrixRotate(float degrees, float cx, float cy) override;

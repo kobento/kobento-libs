@@ -110,6 +110,12 @@ static int encodeUtf8Cp(int32_t cp, char* out) {
 
 // One process-wide font manager, shared by every paint context (see the note in the
 // constructor). Created on first use; SkFontMgr is refcounted and thread-safe.
+// The typeface forceTypefaceFromFile installed, which every family resolves to; null normally.
+static sk_sp<SkTypeface>& ForcedTypeface() {
+    static sk_sp<SkTypeface> sTf;
+    return sTf;
+}
+
 static sk_sp<SkFontMgr> SharedFontMgr() {
     static sk_sp<SkFontMgr> sMgr =
 #if defined(__APPLE__)
@@ -138,16 +144,23 @@ SkiaPaintContext::SkiaPaintContext(RemoteContext& context, SkCanvas* canvas)
     mFontMgr = SharedFontMgr();
 
     // Initialize font with a valid typeface (required on macOS/Skia m143+)
-    auto defaultTf = mFontMgr ? mFontMgr->matchFamilyStyle(nullptr, SkFontStyle())
-                              : nullptr;
+    sk_sp<SkTypeface> defaultTf = ForcedTypeface();
+    if (!defaultTf && mFontMgr) defaultTf = sk_sp<SkTypeface>(mFontMgr->matchFamilyStyle(nullptr, SkFontStyle()));
     if (defaultTf) {
-        mFont = SkFont(sk_sp<SkTypeface>(defaultTf), 14);
+        mFont = SkFont(defaultTf, 14);
     } else {
         mFont.setSize(14);
     }
 }
 
 SkiaPaintContext::~SkiaPaintContext() = default;
+
+bool SkiaPaintContext::forceTypefaceFromFile(const char* path) {
+    auto mgr = SharedFontMgr();
+    if (!mgr) return false;
+    ForcedTypeface() = mgr->makeFromFile(path);
+    return ForcedTypeface() != nullptr;
+}
 
 // ── Bidi text ─────────────────────────────────────────────────────────
 // A string holding right-to-left characters (Hebrew, Arabic, Syriac, Thaana, N'Ko, ...) is
@@ -905,6 +918,7 @@ void SkiaPaintContext::saveLayerAlpha(float alpha, float left, float top,
 
 void SkiaPaintContext::applyTypefaceByName(const std::string& family, int weight, bool italic) {
     if (!mFontMgr || family.empty()) return;
+    if (ForcedTypeface()) { mBaseTypeface = ForcedTypeface(); applyFontVariations(); return; }
     // Cache by (family, weight, italic) in the shared typeface cache; the high marker bit
     // keeps these keys clear of the generic-fontType keys used elsewhere.
     uint64_t key = (1ull << 63)
@@ -1637,6 +1651,7 @@ void SkiaPaintContext::applyPaintBundle(const PaintBundle& bundle) {
                         default: break; // FONT_TYPE_DEFAULT — keep nullptr
                     }
 
+                    if (ForcedTypeface()) tf = ForcedTypeface();
                     if (candidates) {
                         for (int k = 0; candidates[k] && !tf; ++k) {
                             tf = mFontMgr->matchFamilyStyle(candidates[k], style);

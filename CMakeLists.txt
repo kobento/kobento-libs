@@ -153,6 +153,10 @@ file(WRITE "${MINIZ_DIR}/miniz_export.h"
 add_subdirectory(lib/rccore)
 add_subdirectory(lib/rcskia)
 add_subdirectory(lib/rcplayer)
+# The conformance driver (tools/conformance) is built with the tests: a development tool.
+if(RCX_BUILD_TESTS)
+    add_subdirectory(tools/conformance)
+endif()
 
 if(RCX_BUILD_TESTS)
     enable_testing()

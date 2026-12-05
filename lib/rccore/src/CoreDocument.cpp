@@ -8,6 +8,7 @@
 #include "rccore/operations/Header.h"
 #include "rccore/operations/DrawOperations.h"
 #include "rccore/operations/AdvancedOperations.h"
+#include "rccore/LayoutSystem.h"
 #include "rccore/operations/LayoutOperations.h"
 #include "rccore/animation/LayoutAnimation.h"
 #include "rccore/Utils.h"
@@ -69,6 +70,12 @@ bool CoreDocument::initFromBuffer(WireBuffer& buffer) {
             auto db = header->headerMap.find(27);
             if (db != header->headerMap.end() && std::holds_alternative<int32_t>(db->second))
                 mDensityBehavior = std::get<int32_t>(db->second);
+            // Header.FEATURE_MEASURE_VERSION (CoreDocument.getMeasureVersion): absent (or -1)
+            // means the default, LayoutManager.DEFAULT_MEASURE_TYPE (COMPOSITIONAL_MEASURE).
+            auto mv = header->headerMap.find(17);
+            if (mv != header->headerMap.end() && std::holds_alternative<int32_t>(mv->second)
+                && std::get<int32_t>(mv->second) != -1)
+                mMeasureVersion = std::get<int32_t>(mv->second);
             // Header.FEATURE_OPTIMIZATION_LEVEL: absent (or -1) means all.
             auto ol = header->headerMap.find(28);
             if (ol != header->headerMap.end() && std::holds_alternative<int32_t>(ol->second)
@@ -138,6 +145,7 @@ const PropertyBundleModifierOp* CoreDocument::propertyBundleOf(int componentId) 
 void CoreDocument::registerListeners(RemoteContext& context) {
     context.clearListeners();
     context.mDensityBehavior = mDensityBehavior;
+    context.mMeasureVersion = mMeasureVersion;
     registerListenersRecursive(context, mOperations);
     if (!std::getenv("RC_NO_PAINT_ONLY")) context.classifyPaintOnlyVars();   // env: A/B the layout cache
 }
@@ -207,18 +215,21 @@ void CoreDocument::updateTimeVariables(RemoteContext& context) {
     float timeInSec = static_cast<float>(minute * 60 + second);
     float timeInMin = static_cast<float>(hour * 60 + minute);
 
-    context.loadFloat(RemoteContext::ID_OFFSET_TO_UTC, static_cast<float>(gmtoff));
-    context.loadFloat(RemoteContext::ID_CONTINUOUS_SEC, continuousSec);
-    context.loadInteger(RemoteContext::ID_EPOCH_SECOND, static_cast<int>(ms / 1000));
-    context.loadFloat(RemoteContext::ID_TIME_IN_SEC, timeInSec);
-    context.loadFloat(RemoteContext::ID_TIME_IN_MIN, timeInMin);
-    context.loadFloat(RemoteContext::ID_TIME_IN_HR, static_cast<float>(hour));
-    context.loadFloat(RemoteContext::ID_CALENDAR_MONTH, static_cast<float>(month));
-    context.loadFloat(RemoteContext::ID_DAY_OF_MONTH, static_cast<float>(dayOfMonth));
-    context.loadFloat(RemoteContext::ID_WEEK_DAY, static_cast<float>(dayOfWeek));
-    context.loadFloat(RemoteContext::ID_DAY_OF_YEAR, static_cast<float>(dayOfYear));
-    context.loadFloat(RemoteContext::ID_YEAR, static_cast<float>(year));
-    context.loadFloat(RemoteContext::ID_API_LEVEL, static_cast<float>(DOCUMENT_API_LEVEL));
+    if (!(mCalendarAtLoadOnly && mCalendarWritten)) {
+        mCalendarWritten = true;
+        context.loadFloat(RemoteContext::ID_OFFSET_TO_UTC, static_cast<float>(gmtoff));
+        context.loadFloat(RemoteContext::ID_CONTINUOUS_SEC, continuousSec);
+        context.loadInteger(RemoteContext::ID_EPOCH_SECOND, static_cast<int>(ms / 1000));
+        context.loadFloat(RemoteContext::ID_TIME_IN_SEC, timeInSec);
+        context.loadFloat(RemoteContext::ID_TIME_IN_MIN, timeInMin);
+        context.loadFloat(RemoteContext::ID_TIME_IN_HR, static_cast<float>(hour));
+        context.loadFloat(RemoteContext::ID_CALENDAR_MONTH, static_cast<float>(month));
+        context.loadFloat(RemoteContext::ID_DAY_OF_MONTH, static_cast<float>(dayOfMonth));
+        context.loadFloat(RemoteContext::ID_WEEK_DAY, static_cast<float>(dayOfWeek));
+        context.loadFloat(RemoteContext::ID_DAY_OF_YEAR, static_cast<float>(dayOfYear));
+        context.loadFloat(RemoteContext::ID_YEAR, static_cast<float>(year));
+        context.loadFloat(RemoteContext::ID_API_LEVEL, static_cast<float>(DOCUMENT_API_LEVEL));
+    }
 
     // Animation time: seconds since the first frame, not since the epoch. This is what the
     // reference player feeds in (RemoteComposeView computes (now - mStart) * 1e-9), and what a
@@ -248,6 +259,7 @@ void CoreDocument::applyDataOperations(RemoteContext& context, int theme) {
     context.loadFloat(RemoteContext::ID_WINDOW_HEIGHT, context.mHeight);
     context.loadFloat(RemoteContext::ID_DENSITY, context.mDensity);
     context.mDensityBehavior = mDensityBehavior;
+    context.mMeasureVersion = mMeasureVersion;
     context.loadFloat(RemoteContext::ID_FONT_SIZE, 14.0f * context.mDensity);
     updateTimeVariables(context);
     applyOperations(context, mOperations, theme);
@@ -407,8 +419,11 @@ static bool touchDownRecursive(RemoteContext& context, const std::vector<std::un
         if (dim && !dim->visible) continue;
         float absX = dim ? parentX + dim->x : parentX, absY = dim ? parentY + dim->y : parentY;
         // Component.contains: right and bottom edges excluded, so a point on the line between
-        // two rows belongs to the lower one only.
-        if (dim && (x < absX || x >= absX + dim->w || y < absY || y >= absY + dim->h)) continue;
+        // two rows belongs to the lower one only. COMPOSITIONAL_MEASURE (LayoutComponent.
+        // contains): or in an interactive modifier's frame.
+        const bool frames = dim && layoutHasModifierFrames(context, op.get());
+        if (dim && (x < absX || x >= absX + dim->w || y < absY || y >= absY + dim->h)
+            && !(frames && layoutContainsInteractiveFrame(context, op.get(), x - absX, y - absY))) continue;
         float ox = absX, oy = absY;
         childOrigin(context, op.get(), dim, ox, oy);
         bool childHandled = !op->mChildren.empty() && touchDownRecursive(context, op->mChildren, x, y, ox, oy, targets);
@@ -422,6 +437,15 @@ static bool touchDownRecursive(RemoteContext& context, const std::vector<std::un
         });
         for (const auto& child : op->mChildren) {
             const int oc = child->opcode();
+            if (frames && (oc == Operations::MODIFIER_TOUCH_DOWN || oc == Operations::MODIFIER_TOUCH_UP
+                           || oc == Operations::MODIFIER_TOUCH_CANCEL)) {
+                // ComponentModifiers.onTouchDown: a touch handler takes the down only inside its
+                // own frame.
+                float fr[4];
+                if (!layoutModifierFrame(context, op.get(), child.get(), fr)) continue;
+                float lx = x - absX - fr[0], ly = y - absY - fr[1];
+                if (lx < 0 || lx >= fr[2] || ly < 0 || ly >= fr[3]) continue;
+            }
             if (oc == Operations::MODIFIER_TOUCH_DOWN) {
                 for (const auto& action : child->mChildren) action->runAction(context, x, y);
                 own = true;
@@ -681,10 +705,31 @@ static bool isHiddenState(Operation* parent, Operation* op) {
     return std::find(states.begin(), states.end(), op) != states.end() && op != cur;
 }
 
+// Component.getZOrderedChildren: under COMPOSITIONAL_MEASURE, siblings with a z-index are
+// hit-tested in reverse z-index paint order (a stable sort), the topmost first.
+static std::vector<Operation*> clickOrder(RemoteContext& context, const std::vector<std::unique_ptr<Operation>>& ops) {
+    std::vector<Operation*> out;
+    out.reserve(ops.size());
+    for (const auto& op : ops) out.push_back(op.get());
+    if (context.mMeasureVersion < 5) return out;
+    std::vector<float> z(out.size(), 0.0f);
+    bool any = false;
+    for (size_t i = 0; i < out.size(); i++)
+        if (out[i]->getOpComponentId() != -1) any |= layoutZIndex(context, out[i], z[i]);
+    if (!any) return out;
+    std::vector<size_t> idx(out.size());
+    for (size_t i = 0; i < idx.size(); i++) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return z[a] < z[b]; });
+    std::vector<Operation*> sorted(out.size());
+    for (size_t i = 0; i < idx.size(); i++) sorted[i] = out[idx[i]];
+    return sorted;
+}
+
 static bool onClickRecursive(RemoteContext& context, const std::vector<std::unique_ptr<Operation>>& ops, float x, float y, float parentX, float parentY, Operation* parent = nullptr) {
-    for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
-        const auto& op = *it;
-        if (isHiddenState(parent, op.get())) continue;
+    std::vector<Operation*> order = clickOrder(context, ops);
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        Operation* const op = *it;
+        if (isHiddenState(parent, op)) continue;
         int cid = op->getOpComponentId();
         if (cid != -1) {
             auto* dim = context.getComponentDimension(cid);
@@ -695,19 +740,53 @@ static bool onClickRecursive(RemoteContext& context, const std::vector<std::uniq
                 
                 // Component.onClick: a tap outside this component reaches none of its
                 // children (a scrolled-away row is not hit through what covers it).
-                if (x < absX || x > absX + dim->w || y < absY || y > absY + dim->h) continue;
+                // COMPOSITIONAL_MEASURE (LayoutComponent.contains): its own box, right and
+                // bottom edges out, or an interactive modifier's frame.
+                const bool frames = layoutHasModifierFrames(context, op);
+                if (frames) {
+                    bool inside = x >= absX && x < absX + dim->w && y >= absY && y < absY + dim->h;
+                    if (!inside && !layoutContainsInteractiveFrame(context, op, x - absX, y - absY)) continue;
+                } else if (x < absX || x > absX + dim->w || y < absY || y > absY + dim->h) continue;
 
                 // Children first (back to front), from their origin: inside this one's
                 // padding and shifted by its scroll.
                 if (!op->mChildren.empty()) {
                     float ox = absX, oy = absY;
-                    childOrigin(context, op.get(), dim, ox, oy);
-                    if (onClickRecursive(context, op->mChildren, x, y, ox, oy, op.get())) {
+                    childOrigin(context, op, dim, ox, oy);
+                    if (onClickRecursive(context, op->mChildren, x, y, ox, oy, op)) {
                         return true;
                     }
                 }
 
-                {
+                if (frames) {
+                    // ComponentModifiers.onClick: every click handler, last first, that the tap
+                    // falls in the frame of, with the tap in that frame's coordinates.
+                    bool handled = false;
+                    for (auto ci = op->mChildren.rbegin(); ci != op->mChildren.rend(); ++ci) {
+                        Operation* child = ci->get();
+                        int coc = child->opcode();
+                        if (coc != 59 && coc != 83) continue;
+                        auto* mc = coc == 83 ? dynamic_cast<ModifierMultiClick*>(child) : nullptr;
+                        if (coc == 83 && (!mc || mc->clickType != 0)) continue;
+                        float fr[4];
+                        if (!layoutModifierFrame(context, op, child, fr)) continue;
+                        float lx = x - absX - fr[0], ly = y - absY - fr[1];
+                        if (lx < 0 || lx >= fr[2] || ly < 0 || ly >= fr[3]) continue;
+                        if (isLayoutAnimationEnabled()) {
+                            float now = context.getFloat(RemoteContext::ID_ANIMATION_TIME);
+                            if (coc == 59) {
+                                auto* c = static_cast<ModifierClick*>(child);
+                                c->rippleStart = now; c->rippleX = lx; c->rippleY = ly;
+                            } else {
+                                mc->rippleStart = now; mc->rippleX = lx; mc->rippleY = ly;
+                            }
+                        }
+                        for (const auto& action : child->mChildren) action->runAction(context, x, y);
+                        context.needsRepaint();
+                        handled = true;
+                    }
+                    if (handled) return true;
+                } else {
                     for (const auto& child : op->mChildren) {
                         if (child->opcode() == 59) { // MODIFIER_CLICK
                             // ClickModifierOperation.onClick: a ripple from the click point

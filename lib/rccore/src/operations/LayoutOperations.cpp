@@ -1,6 +1,9 @@
 #include <set>
+#include <functional>
 #include "rccore/operations/LayoutOperations.h"
 #include "rccore/easing/CubicEasing.h"
+#include "rccore/easing/BounceCurve.h"
+#include "rccore/easing/ElasticOutCurve.h"
 #include "rccore/operations/AdvancedOperations.h"
 #include "rccore/LayoutSystem.h"
 #include "rccore/RemoteContext.h"
@@ -345,6 +348,10 @@ static void inflateLayout(Operation* self, LayoutState& ls) {
     ls.paintMods.clear();
     ls.animSpec = nullptr;
     ls.hasCollapsePriority = false;
+    ls.mods.clear();
+    ls.firstWidthMod = nullptr;
+    ls.firstHeightMod = nullptr;
+    ls.hasFrames = false;
     bool sawWidth = false;
     bool sawHeight = false;
 
@@ -352,6 +359,9 @@ static void inflateLayout(Operation* self, LayoutState& ls) {
     for (auto& childPtr : self->mChildren) {
         Operation* child = childPtr.get();
         if (isModifierOp(child)) {
+            ls.mods.push_back(child);
+            if (child->opcode() == 16 && !ls.firstWidthMod) ls.firstWidthMod = child;
+            if (child->opcode() == 67 && !ls.firstHeightMod) ls.firstHeightMod = child;
             // Extract modifier data
             switch (child->opcode()) {
                 case 211: { // ModifierVisibility
@@ -635,7 +645,7 @@ static void collapsedWrapSize(const LayoutState& ls, RemoteContext& ctx, Measure
 static void measureCollapsibleChildren(const LayoutState& ls, PaintContext* pc, RemoteContext& ctx,
                                        MeasurePass& measure, int axis, float mainMax,
                                        float crossMax, float& measuredW, float& measuredH,
-                                       bool hasHWrap, bool hasVWrap);
+                                       bool hasHWrap, bool hasVWrap, bool& selfGone);
 
 static float resolveVar(float v, const RemoteContext& ctx) {
     if (Utils::isVariable(v)) {
@@ -856,6 +866,16 @@ static void paintLayoutComponent(Operation* op, RemoteContext& ctx, MeasurePass&
 // paint SKIP the whole measure/layout pass when no layout input changed — matching the androidx
 // RootLayoutComponent.mNeedsMeasure gate — while still painting every frame (so paint-time
 // offset/alpha/colour animations are unaffected).
+#include "LayoutCompositionalState.inc"
+
+// FlowLayout under COMPOSITIONAL_MEASURE: the rows of its last measure
+// (segmentComponentsCompositional) and their heights.
+struct CmFlowRows {
+    std::vector<std::vector<Operation*>> rows;
+    std::vector<float> heights;
+    float w = -1.0f, h = -1.0f;   // the inner size they were measured for
+};
+
 struct LayoutCache {
     std::unordered_map<Operation*, LayoutState> states;
     MeasurePass measure;
@@ -865,6 +885,13 @@ struct LayoutCache {
     float w = -1.0f, h = -1.0f;
     uint64_t epoch = 0;            // RemoteContext.mLayoutEpoch at the last layout
     float dpScale = 1.0f, density = 1.0f;   // the density scales the states were inflated with
+    // COMPOSITIONAL_MEASURE state the reference keeps on its components across passes: a
+    // text's last measured size (mTextW / mTextH), a flow's rows.
+    std::unordered_map<Operation*, std::pair<float, float>> textSize;
+    std::unordered_map<Operation*, CmFlowRows> flowRows;
+    // The compositional layout animation state of each component (Component's mLayout* and
+    // presented fields, its ComponentAnimation).
+    std::unordered_map<Operation*, CmAnimState> cmAnims;
 };
 
 static LayoutCache& cacheFor(RemoteContext& ctx) {
@@ -896,6 +923,52 @@ static int getComponentId(const Operation* op) {
         case 93:  return static_cast<const LayoutCustom*>(op)->componentId;
         default: return -1;
     }
+}
+
+// FlowLayout.segmentComponents: children into rows. A row ends when the next child does not fit
+// (the spacing between children counted) or after maxItemsInEachRow children; past maxLines rows,
+// or once the rows reach maxHeight, the remaining children are GONE. WEIGHT children count their
+// WidthIn minimum. Children already GONE ride along in the current row.
+static std::vector<std::vector<Operation*>> segmentFlow(Operation* op, RemoteContext& ctx,
+        const std::vector<Operation*>& children, float maxW, float maxH, float spacedBy,
+        MeasurePass& measure) {
+    auto* flow = static_cast<LayoutFlow*>(op);
+    const int maxItems = flow->maxItemsInEachRow > 0 ? flow->maxItemsInEachRow : INT32_MAX;
+    const int maxLines = flow->maxLines > 0 ? flow->maxLines : INT32_MAX;
+    std::vector<std::vector<Operation*>> rows;
+    rows.push_back({});
+    float currentRowWidth = 0, currentRowMaxHeight = 0, currentTotalHeight = 0;
+    int rowItems = 0;
+    bool overflow = false;
+    for (auto* child : children) {
+        auto& cm = measure.get(getComponentId(child));
+        if (overflow) { cm.visibility = VIS_GONE; continue; }
+        if (cm.isGone()) { rows.back().push_back(child); continue; }
+        float childW = 0, childH = cm.h;
+        auto& childLS = getLS(ctx, child);
+        if (childLS.widthType == DimType::WEIGHT) {
+            if (childLS.widthInMin > 0) childW = childLS.widthInMin;
+        } else {
+            childW = cm.w;
+        }
+        if (currentRowWidth + childW > maxW || rowItems >= maxItems) {
+            if ((int)rows.size() >= maxLines || currentTotalHeight + currentRowMaxHeight >= maxH) {
+                overflow = true;
+                cm.visibility = VIS_GONE;
+                continue;
+            }
+            currentTotalHeight += currentRowMaxHeight;
+            rows.push_back({});
+            currentRowWidth = 0;
+            currentRowMaxHeight = 0;
+            rowItems = 0;
+        }
+        rows.back().push_back(child);
+        rowItems++;
+        currentRowWidth += childW + spacedBy;
+        currentRowMaxHeight = std::max(currentRowMaxHeight, childH);
+    }
+    return rows;
 }
 // Resolve a component's visibility from its modifier every measure pass. The reference
 // re-evaluates unconditionally (ComponentVisibilityOperation.evaluateInLayout) and maps
@@ -954,14 +1027,17 @@ static void drawSpaced(PaintContext* pc, const std::string& s, float x, float y,
     }
 }
 
-static void measureText(Operation* op, PaintContext* pc, RemoteContext& ctx,
-                        float minW, float maxW, float minH, float maxH,
-                        MeasurePass& measure) {
+// The text's own size in a content box of contentMaxW x contentMaxH (CoreText/TextLayout
+// computeWrapSize, padding and size modifiers left out): its width (the widest wrapped line,
+// or the unwrapped width) and height. Records the unwrapped width (lastTextW) and the ascent.
+// With maxWordW, only the widest whitespace-delimited word is measured into it (CoreText.
+// measureMaxWordWidth, the IntrinsicSize.Min width of a wrapping text).
+static void measureTextContentEx(Operation* op, PaintContext* pc, RemoteContext& ctx, LayoutState& ls,
+                                 float contentMaxW, float contentMaxH, float& outW, float& outH,
+                                 float* maxWordW) {
     int cid = getComponentId(op);
-    auto& m = measure.get(cid);
-    auto& ls = getLS(ctx, op);
-    inflateLayout(op, ls);
-
+    (void)cid;
+    float maxW = contentMaxW, maxH = contentMaxH;
     int tid = 0;
     float fsize = 16;
     int col = 0;
@@ -1033,8 +1109,8 @@ static void measureText(Operation* op, PaintContext* pc, RemoteContext& ctx,
     ls.autoFontSize = -1;
     if (op->opcode() != 208 && pc) {
         auto* ct = static_cast<CoreTextOp*>(op);
-        const float availW = maxW - ls.paddingLeft - ls.paddingRight;
-        const float availH = maxH - ls.paddingTop - ls.paddingBottom;
+        const float availW = maxW;
+        const float availH = maxH;
         if (ct->autosize && availW > 0 && availW < 1e8f) {
             const float lo0 = ct->minFontSize > 0 ? ct->minFontSize : 4.0f;
             const float hi0 = ct->maxFontSize > 0 ? ct->maxFontSize : 400.0f;
@@ -1052,20 +1128,38 @@ static void measureText(Operation* op, PaintContext* pc, RemoteContext& ctx,
         }
     }
     const float lsPx = lsEm * fsize;
+    if (maxWordW) {
+        float best = 0.0f;
+        size_t i = 0, n = text.size();
+        auto isWs = [](char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; };
+        while (i < n) {
+            while (i < n && isWs(text[i])) i++;
+            size_t start = i;
+            while (i < n && !isWs(text[i])) i++;
+            if (i > start) {
+                std::string word = text.substr(start, i - start);
+                float w = (pc ? pc->measureTextWidth(word, fsize) : fsize * 0.6f * word.size())
+                          + lsPx * utf8Count(word);
+                if (w > best && w <= std::numeric_limits<float>::max()) best = w;
+            }
+        }
+        *maxWordW = best;
+        outW = 0.0f;
+        outH = 0.0f;
+        return;
+    }
     float textW = (pc ? pc->measureTextWidth(text, fsize) : fsize * 0.6f * text.size())
                   + lsPx * utf8Count(text);
     ls.lastTextW = textW;
     float lineH = pc ? pc->measureTextHeight(text, fsize) : fsize * 1.2f;
     // Capture the baseline with this component's own typeface applied (the guard is
     // still active here), so getAlignByValue can align mixed styles on one baseline.
-    ls.textBaseline = ls.paddingTop + (pc ? pc->measureTextAscent(text, fsize)
-                                          : fsize * 0.8f);
+    ls.textAscent = pc ? pc->measureTextAscent(text, fsize) : fsize * 0.8f;
     ls.hasTextBaseline = true;
     LTRACE("    measureText cid=%d tid=%d text='%.20s' fsize=%.1f textW=%.1f lineH=%.1f maxW=%.1f maxH=%.1f\n",
            cid, tid, text.c_str(), fsize, textW, lineH, maxW, maxH);
 
     // Check if text needs wrapping within the available width or has embedded newlines
-    float contentMaxW = maxW - ls.paddingLeft - ls.paddingRight;
     float textH = lineH;
     bool hasNewlines = (text.find('\n') != std::string::npos);
     // The reference wraps only when the text overflows AND more than one line is
@@ -1095,6 +1189,25 @@ static void measureText(Operation* op, PaintContext* pc, RemoteContext& ctx,
         }
         textW = std::min(maxLineW, contentMaxW > 0 ? contentMaxW : maxLineW);
     }
+    outW = textW;
+    outH = textH;
+}
+static void measureTextContent(Operation* op, PaintContext* pc, RemoteContext& ctx, LayoutState& ls,
+                               float contentMaxW, float contentMaxH, float& outW, float& outH) {
+    measureTextContentEx(op, pc, ctx, ls, contentMaxW, contentMaxH, outW, outH, nullptr);
+}
+
+static void measureText(Operation* op, PaintContext* pc, RemoteContext& ctx,
+                        float minW, float maxW, float minH, float maxH,
+                        MeasurePass& measure) {
+    int cid = getComponentId(op);
+    auto& m = measure.get(cid);
+    auto& ls = getLS(ctx, op);
+    inflateLayout(op, ls);
+    float textW = 0, textH = 0;
+    measureTextContent(op, pc, ctx, ls, maxW - ls.paddingLeft - ls.paddingRight,
+                       maxH - ls.paddingTop - ls.paddingBottom, textW, textH);
+    ls.textBaseline = ls.paddingTop + ls.textAscent;
 
     float measuredW = textW + ls.paddingLeft + ls.paddingRight;
     float measuredH = textH + ls.paddingTop + ls.paddingBottom;
@@ -1124,7 +1237,7 @@ static void measureText(Operation* op, PaintContext* pc, RemoteContext& ctx,
     applyVisibility(ls, ctx, m);
     m.w = measuredW;
     m.h = measuredH;
-    LTRACE("    measureText DONE cid=%d w=%.1f h=%.1f (text='%.20s' fsize=%.1f)\n", cid, m.w, m.h, text.c_str(), fsize);
+    LTRACE("    measureText DONE cid=%d w=%.1f h=%.1f\n", cid, m.w, m.h);
 }
 
 // ── Min intrinsic size (Component.minIntrinsicWidth / minIntrinsicHeight) ──
@@ -1247,6 +1360,13 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
         measuredW = std::isnan(wv) ? maxW : maxW * wv;
         minW = std::isnan(wv) ? insetMaxW
                               : measuredW - ls.paddingLeft - ls.paddingRight;
+    } else if (ls.widthType == DimType::FILL_PARENT_MAX_WIDTH) {
+        // fillParentMaxWidth(fraction): a fraction of the viewport, whatever the parent offers
+        // (BaseModernMeasurePolicy). The viewport is the window here: the reference narrows it
+        // to a scrolling parent's visible width, which this engine does not track.
+        float wv = resolveVar(ls.widthValue, ctx);
+        measuredW = ctx.mWidth * (std::isnan(wv) ? 1.0f : wv);
+        minW = measuredW - ls.paddingLeft - ls.paddingRight;
     } else if (ls.widthType != DimType::WEIGHT) {
         // max then min, as the reference: a widthIn minimum above the parent's maximum
         // gives the maximum (std::clamp is undefined when min > max).
@@ -1266,6 +1386,10 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
         measuredH = std::isnan(hv) ? maxH : maxH * hv;
         minH = std::isnan(hv) ? insetMaxH
                               : measuredH - ls.paddingTop - ls.paddingBottom;
+    } else if (ls.heightType == DimType::FILL_PARENT_MAX_HEIGHT) {
+        float hv = resolveVar(ls.heightValue, ctx);
+        measuredH = ctx.mHeight * (std::isnan(hv) ? 1.0f : hv);
+        minH = measuredH - ls.paddingTop - ls.paddingBottom;
     } else if (ls.heightType != DimType::WEIGHT) {
         measuredH = std::min(std::max(measuredH, minH), maxH);
         hasVWrap = (ls.heightType == DimType::WRAP);
@@ -1285,7 +1409,8 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
     // A collapsible row or column measures its children afresh each time (the reference's
     // computeVisibleChildren(fresh = true) clears the GONE it gave them): what an earlier
     // measure in this frame dropped is not gone for good (EXAMPLES_FINDINGS U39).
-    if (oc == 230 || oc == 233) for (auto* child : ls.layoutChildren) unhide(child, ctx, measure);
+    // A flow too: the children its last measure dropped past maxLines come back when they fit.
+    if (oc == 230 || oc == 233 || oc == 240) for (auto* child : ls.layoutChildren) unhide(child, ctx, measure);
 
     if (oc == 240) {
         // FlowLayout: wrap children into rows based on available width
@@ -1298,35 +1423,8 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
             measureComponent(child, pc, ctx, 0, insetMaxW, 0, insetMaxH, measure);
         }
 
-        // Segment children into rows based on available width
-        // WEIGHT children use their WidthIn minimum for segmentation (matching TS)
-        std::vector<std::vector<Operation*>> rows;
-        rows.push_back({});
-        float currentRowWidth = 0;
-
-        for (auto* child : ls.layoutChildren) {
-            auto& cm = measure.get(getComponentId(child));
-            if (cm.isGone()) {
-                rows.back().push_back(child);
-                continue;
-            }
-            float childW = 0;
-            auto& childLS = getLS(ctx, child);
-            if (childLS.widthType == DimType::WEIGHT) {
-                // Use minimum WidthIn width for WEIGHT children
-                if (childLS.widthInMin > 0) {
-                    childW = childLS.widthInMin;
-                }
-            } else {
-                childW = cm.w;
-            }
-            if (currentRowWidth + childW > insetMaxW && !rows.back().empty()) {
-                rows.push_back({});
-                currentRowWidth = 0;
-            }
-            rows.back().push_back(child);
-            currentRowWidth += childW;
-        }
+        // Segment children into rows (FlowLayout.segmentComponents)
+        auto rows = segmentFlow(op, ctx, ls.layoutChildren, insetMaxW, insetMaxH, spacedBy, measure);
 
         // Calculate wrapW/wrapH from rows
         for (auto& row : rows) {
@@ -1564,6 +1662,7 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
     // A fitBox none of whose children fit is GONE itself (the reference's OVERRIDE_GONE on
     // self): it takes no room in its parent and the report can say it shows nothing.
     bool fitBoxEmpty = false;
+    bool collapsibleEmpty = false;
     // Always re-measure children with the final available space (matching TS computeSize)
     {
         float childMaxW = std::max(0.0f, measuredW - ls.paddingLeft - ls.paddingRight);
@@ -1584,7 +1683,7 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
         if (oc == 203 || oc == 230) {
             if (oc == 230) {
                 measureCollapsibleChildren(ls, pc, ctx, measure, 0, childMaxW, childMaxH,
-                                           measuredW, measuredH, hasHWrap, hasVWrap);
+                                           measuredW, measuredH, hasHWrap, hasVWrap, collapsibleEmpty);
             } else {
                 // Row: as the column below, a WEIGHT child gets its share of what the others
                 // leave, as the reference's RowLayout does (childMinWidth = weight * max /
@@ -1676,7 +1775,7 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
             }
             if (oc == 233) {
                 measureCollapsibleChildren(ls, pc, ctx, measure, 1, childMaxH, childMaxW,
-                                           measuredW, measuredH, hasHWrap, hasVWrap);
+                                           measuredW, measuredH, hasHWrap, hasVWrap, collapsibleEmpty);
             }
         } else if (oc == 176) {
             // FitBoxLayout.computeWrapSizePriorityFix (FEATURE_PRIORITY_FIX is on by default):
@@ -1749,7 +1848,7 @@ static void measureLayoutManager(Operation* op, PaintContext* pc, RemoteContext&
     // resized smaller must get a smaller canvas, not one drawn past its box: U40.)
 
     applyVisibility(ls, ctx, m);
-    if (fitBoxEmpty) m.visibility = VIS_GONE;
+    if (fitBoxEmpty || collapsibleEmpty) m.visibility = VIS_GONE;
     m.w = measuredW;
     m.h = measuredH;
     LTRACE("  measureLayout DONE cid=%d opcode=%d w=%.1f h=%.1f wrapW=%.1f wrapH=%.1f hasHWrap=%d hasVWrap=%d\n",
@@ -1827,32 +1926,8 @@ static void layoutManager(Operation* op, RemoteContext& ctx, MeasurePass& measur
         int vPos = static_cast<LayoutFlow*>(op)->vertical;
         float spacedBy = static_cast<LayoutFlow*>(op)->spacedBy * gDpScale;
 
-        // Segment children into rows (WEIGHT children use WidthIn min, matching TS)
-        std::vector<std::vector<Operation*>> rows;
-        rows.push_back({});
-        float currentRowWidth = 0;
-        for (auto* child : ls.layoutChildren) {
-            auto& cm = measure.get(getComponentId(child));
-            if (cm.isGone()) {
-                rows.back().push_back(child);
-                continue;
-            }
-            float childW = 0;
-            auto& childLS = getLS(ctx, child);
-            if (childLS.widthType == DimType::WEIGHT) {
-                if (childLS.widthInMin > 0) {
-                    childW = childLS.widthInMin;
-                }
-            } else {
-                childW = cm.w;
-            }
-            if (currentRowWidth + childW > selfW && !rows.back().empty()) {
-                rows.push_back({});
-                currentRowWidth = 0;
-            }
-            rows.back().push_back(child);
-            currentRowWidth += childW;
-        }
+        // Segment children into rows (FlowLayout.segmentComponents)
+        auto rows = segmentFlow(op, ctx, ls.layoutChildren, selfW, selfH, spacedBy, measure);
 
         // Calculate total rows height for vertical positioning
         float rowsHeight = 0;
@@ -2387,6 +2462,11 @@ static Operation* stateAt(const LayoutState& ls, int idx) {
     return ls.layoutChildren[0];   // getLayout: the first child when the index is out of range
 }
 
+static bool gCompositional = false;   // COMPOSITIONAL_MEASURE: a measure version of 5 or more
+static void cmStateLayoutMeasured(Operation* op, RemoteContext& ctx, MeasurePass& measure,
+                                  const std::vector<Operation*>& panes, int curPos, int prevPos,
+                                  const std::unordered_map<int, std::vector<Operation*>>& painted);
+
 static void measureStateLayout(Operation* op, PaintContext* pc, RemoteContext& ctx,
                                float minW, float maxW, float minH, float maxH,
                                MeasurePass& measure) {
@@ -2420,6 +2500,9 @@ static void measureStateLayout(Operation* op, PaintContext* pc, RemoteContext& c
     int paneId = getComponentId(layout);
     measure.get(paneId).visibility = VIS_VISIBLE;      // layout.setVisibility(VISIBLE)
     measureComponent(layout, pc, ctx, minW, maxW, minH, maxH, measure);
+    // (setVisibility(VISIBLE) is the pane's visibility from here on: a visibility modifier on
+    // the pane itself applies only when its variable changes, which measuring re-read.)
+    measure.get(paneId).visibility = VIS_VISIBLE;
 
     // statePaintedComponents: per animation id, its component in each state.
     std::unordered_map<int, std::vector<Operation*>> painted;
@@ -2436,6 +2519,17 @@ static void measureStateLayout(Operation* op, PaintContext* pc, RemoteContext& c
     for (size_t i = 0; i < ls.layoutChildren.size(); i++) {
         if (ls.layoutChildren[i] == layout) curPos = (int)i;
         if (ls.layoutChildren[i] == previous) prevPos = (int)i;
+    }
+
+    if (gCompositional) {
+        // StateLayout.measure under COMPOSITIONAL_MEASURE: shared elements seeded from their
+        // counterparts, the previous state's leaving components marked GONE.
+        cmStateLayoutMeasured(op, ctx, measure, ls.layoutChildren, curPos, prevPos, painted);
+        const auto& pm = measure.get(paneId);
+        self.x = pm.x; self.y = pm.y; self.w = pm.w; self.h = pm.h;
+        self.visibility = pm.visibility;
+        sl->measuredIndex = sl->currentIndex;
+        return;
     }
 
     // In a transition, a shared component of the new state starts from the bounds its
@@ -2592,6 +2686,8 @@ static bool hasChildWithComputedLayout(Operation* op, RemoteContext& ctx) {
     return found;
 }
 
+#include "LayoutCompositional.inc"
+
 static void measureComponentUncached(Operation* op, PaintContext* pc, RemoteContext& ctx,
                                      float minW, float maxW, float minH, float maxH,
                                      MeasurePass& measure);
@@ -2607,8 +2703,23 @@ static void measureComponent(Operation* op, PaintContext* pc, RemoteContext& ctx
         auto& ls = getLS(ctx, op);
         inflateLayout(op, ls);
         cache = !hasDynamicComputes(op, ctx) && !hasChildWithComputedLayout(op, ctx);
+        // COMPOSITIONAL_MEASURE (LayoutManager.measure): exact constraints only, and never a
+        // fillParentMax* (it reads the viewport) nor a computed layout.
+        if (cache && gCompositional) {
+            for (auto* mod : ls.mods) {
+                if ((mod->opcode() == 16 || mod->opcode() == 67)
+                    && (cmDimType(mod) == DimType::FILL_PARENT_MAX_WIDTH
+                        || cmDimType(mod) == DimType::FILL_PARENT_MAX_HEIGHT)) { cache = false; break; }
+            }
+            if (!ls.measureComputes.empty() || !ls.positionComputes.empty()) cache = false;
+        }
     }
-    if (cache && measure.get(cid).hasCachedConstraints(gMeasurePassId, minW, maxW, minH, maxH)) return;
+    if (cid != -1) measure.get(cid).measuredPass = gMeasurePassId;
+    if (cache && measure.get(cid).hasCachedConstraints(gMeasurePassId, minW, maxW, minH, maxH, !gCompositional)) {
+        auto& m = measure.get(cid);
+        if (gCompositional && m.selfHidden) m.addVisibilityOverride(VIS_OVERRIDE_GONE);
+        return;
+    }
     measureComponentUncached(op, pc, ctx, minW, maxW, minH, maxH, measure);
     if (cache) measure.get(cid).setCachedConstraints(gMeasurePassId, minW, maxW, minH, maxH);
 }
@@ -2617,6 +2728,12 @@ static void measureComponentUncached(Operation* op, PaintContext* pc, RemoteCont
                                      float minW, float maxW, float minH, float maxH,
                                      MeasurePass& measure) {
     int oc = op->opcode();
+    if (gCompositional && oc != 217 && isLayoutComponent(op)) {
+        // LayoutManager.measure → CompositionalMeasurePolicy.measure (a StateLayout measures
+        // its current state itself).
+        cmMeasure(op, pc, ctx, minW, maxW, minH, maxH, measure);
+        return;
+    }
     if (oc == 208 || oc == 239) {
         measureText(op, pc, ctx, minW, maxW, minH, maxH, measure);
     } else if (oc == 217) {
@@ -2628,8 +2745,99 @@ static void measureComponentUncached(Operation* op, PaintContext* pc, RemoteCont
 
 
 
+// ── COMPOSITIONAL_MEASURE hit testing (ComponentModifiers.resolveInteractiveLocalCoords,
+// containsInteractiveFrame) ──
+static LayoutState* frameState(RemoteContext& ctx, const Operation* component) {
+    if (!ctx.mLayoutCache) return nullptr;
+    auto& states = cacheFor(ctx).states;
+    auto it = states.find(const_cast<Operation*>(component));
+    if (it == states.end() || !it->second.hasFrames) return nullptr;
+    if (it->second.frames.size() < it->second.mods.size() * 4) return nullptr;
+    return &it->second;
+}
+// LayoutComponent.getZIndex(context): the component's (last) z-index modifier, evaluated
+// (ZIndexModifierOperation.evaluateValue); false when it has none.
+bool layoutZIndex(RemoteContext& ctx, const Operation* component, float& z) {
+    bool has = false;
+    for (const auto& c : component->mChildren) {
+        if (c->opcode() != 223) continue;
+        float v = static_cast<const ModifierZIndex*>(c.get())->zIndex;
+        z = Utils::isVariable(v) ? ctx.getFloat(Utils::idFromNan(v)) : v;
+        has = true;
+    }
+    return has;
+}
+
+// LayoutComponent.getPaintOrderChildren: stably sorted by z-index when a child has one.
+static std::vector<Operation*> cmPaintOrder(RemoteContext& ctx, const std::vector<Operation*>& children) {
+    bool any = false;
+    std::vector<float> z(children.size(), 0.0f);
+    for (size_t i = 0; i < children.size(); i++) any |= layoutZIndex(ctx, children[i], z[i]);
+    std::vector<Operation*> out = children;
+    if (!any) return out;
+    std::vector<size_t> idx(children.size());
+    for (size_t i = 0; i < idx.size(); i++) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return z[a] < z[b]; });
+    for (size_t i = 0; i < idx.size(); i++) out[i] = children[idx[i]];
+    return out;
+}
+
+bool layoutHasModifierFrames(RemoteContext& ctx, const Operation* component) {
+    return frameState(ctx, component) != nullptr;
+}
+bool layoutModifierFrame(RemoteContext& ctx, const Operation* component, const Operation* modifier,
+                         float frame[4]) {
+    LayoutState* ls = frameState(ctx, component);
+    if (!ls) return false;
+    float offX = 0.0f, offY = 0.0f;
+    for (size_t i = 0; i < ls->mods.size(); i++) {
+        if (ls->mods[i] == modifier) {
+            // ComponentModifiers.getModifierLiveOrigin: the frame plus the offsets before it.
+            frame[0] = ls->frames[i * 4] + offX;
+            frame[1] = ls->frames[i * 4 + 1] + offY;
+            frame[2] = ls->frames[i * 4 + 2];
+            frame[3] = ls->frames[i * 4 + 3];
+            return true;
+        }
+        if (ls->mods[i]->opcode() == 221) {
+            float dx, dy;
+            cmOffset(ls->mods[i], ctx, dx, dy);
+            offX += dx;
+            offY += dy;
+        }
+    }
+    return false;
+}
+static bool isInteractiveModifier(int oc) {
+    // ClickHandler (click, multi-click), TouchHandler (touch down / up / cancel, scroll, ripple).
+    return oc == 59 || oc == 83 || oc == 219 || oc == 220 || oc == 225 || oc == 226 || oc == 229;
+}
+bool layoutContainsInteractiveFrame(RemoteContext& ctx, const Operation* component, float lx, float ly) {
+    LayoutState* ls = frameState(ctx, component);
+    if (!ls) return false;
+    float offX = 0.0f, offY = 0.0f;
+    for (size_t i = 0; i < ls->mods.size(); i++) {
+        int oc = ls->mods[i]->opcode();
+        if (oc == 221) {
+            float dx, dy;
+            cmOffset(ls->mods[i], ctx, dx, dy);
+            offX += dx;
+            offY += dy;
+        } else if (isInteractiveModifier(oc)) {
+            float fx = ls->frames[i * 4] + offX, fy = ls->frames[i * 4 + 1] + offY;
+            float fw = ls->frames[i * 4 + 2], fh = ls->frames[i * 4 + 3];
+            if (lx >= fx && lx < fx + fw && ly >= fy && ly < fy + fh) return true;
+        }
+    }
+    return false;
+}
+
 // ── Generic layout dispatcher ────────────────────────────────────────
 static void layoutComponent(Operation* op, RemoteContext& ctx, MeasurePass& measure) {
+    if (gCompositional && op->opcode() != 217 && isLayoutComponent(op)) {
+        cmLayout(op, ctx, measure);
+        return;
+    }
     if (op->opcode() == 217) {
         layoutStateLayout(op, ctx, measure);
     } else if (isLayoutComponent(op) && op->opcode() != 208 && op->opcode() != 239) {
@@ -2649,9 +2857,36 @@ void resetLayoutOverflowCounts() { gLayoutOverflow = LayoutOverflowCounts{}; gLa
 // nothing. Its dimensions are stored as 0 and it is left out of the overflow counts.
 static int gGoneDepth = 0;
 
+// The effective visibility of the component being stored's ancestors (Component.
+// mAncestorVisibility): a component reports its own combined with theirs, under the
+// semilattice VISIBLE < INVISIBLE < GONE (Component.Visibility.combine; isGone / isInvisible).
+static int gAncestorVis = VIS_VISIBLE;
+// COMPOSITIONAL_MEASURE: the document position of the parent's content origin (its
+// getLocationInWindow for a child), so a component's POS_ROOT_X / Y is where it is.
+static float gParentContentX = 0.0f, gParentContentY = 0.0f;
+static int combineVisibility(int parent, int child) {
+    if (parent == VIS_GONE || child == VIS_GONE) return VIS_GONE;
+    if (parent == VIS_INVISIBLE || child == VIS_INVISIBLE) return VIS_INVISIBLE;
+    return VIS_VISIBLE;
+}
+
+// StateLayout shared elements (Component.getEffectiveVisibilityParent): a component whose
+// animation id has a counterpart in the StateLayout's measured state takes its ancestors'
+// visibility from the StateLayout, not from its own state pane.
+static std::unordered_map<Operation*, int> gSharedAncestorVis;
+
 static void storeMeasuredDimensions(Operation* op, RemoteContext& ctx, MeasurePass& measure) {
     int cid = getComponentId(op);
     auto& ls = getLS(ctx, op);
+    if (!gSharedAncestorVis.empty()) {
+        auto it = gSharedAncestorVis.find(op);
+        if (it != gSharedAncestorVis.end()) gAncestorVis = it->second;
+    }
+    const int savedAncestorVis = gAncestorVis;
+    struct AncestorRestore { int v; ~AncestorRestore() { gAncestorVis = v; } } ancestorRestore{savedAncestorVis};
+    const float savedOX = gParentContentX, savedOY = gParentContentY;
+    struct OriginRestore { float x, y; ~OriginRestore() { gParentContentX = x; gParentContentY = y; } }
+        originRestore{savedOX, savedOY};
 
     if (cid != -1 && measure.contains(cid)) {
         auto& m = measure.get(cid);
@@ -2660,7 +2895,29 @@ static void storeMeasuredDimensions(Operation* op, RemoteContext& ctx, MeasurePa
         const bool goneHere = m.isGone() || gGoneDepth > 0;
         // Store outer dimensions for the component itself
         ctx.setComponentDimension(cid, m.w, m.h, m.x, m.y);
-        {
+        const int effVis = combineVisibility(savedAncestorVis, visEffective(m.visibility));
+        ctx.setComponentLayoutVisibility(cid, effVis);
+        gAncestorVis = effVis;
+        if (gCompositional && ls.hasFrames) {
+            // LayoutComponent.getLocationInWindow: the content frame's live origin.
+            float ox = 0.0f, oy = 0.0f;
+            cmContentLiveOrigin(ls, ctx, ox, oy);
+            ctx.setComponentContent(cid, ox, oy, m.isVisible());
+            // Component.updateComponentValues POS_ROOT_X / Y: getLocationInWindow(forSelf).
+            const float absX = savedOX + m.x, absY = savedOY + m.y;
+            ctx.setComponentRoot(cid, absX, absY);
+            float sx = 0.0f, sy = 0.0f;
+            if (ls.hasScroll) {
+                float pos = Utils::isVariable(ls.scrollPosition) || !ls.scrollOp
+                        ? resolveVar(ls.scrollPosition, ctx)
+                        : static_cast<ModifierScroll*>(ls.scrollOp)->scrollOffset;
+                if (ls.scrollOp)
+                    pos = std::max(0.0f, std::min(static_cast<ModifierScroll*>(ls.scrollOp)->maxScroll, pos));
+                if (ls.scrollDirection == 0) sy = -pos; else sx = -pos;
+            }
+            gParentContentX = absX + ox + sx;
+            gParentContentY = absY + oy + sy;
+        } else {
             float ox = ls.paddingLeft, oy = ls.paddingTop;
             if (ls.hasOffset) {
                 auto res = [&](float v) { return std::isnan(v) ? ctx.getFloat(Utils::idFromNan(v)) : v; };
@@ -2856,10 +3113,24 @@ static void storeMeasuredDimensions(Operation* op, RemoteContext& ctx, MeasurePa
         // reads the component's full size in the reference (ANM-02: a spacer of
         // @go * (componentWidth() - 22) inside a track padded by 22), not its inner one.
         for (int lcid : ls.layoutContentIds) ctx.setComponentDimension(lcid, m.w, m.h, m.x, m.y);
+        if (gCompositional && ls.hasFrames) {
+            // CanvasLayout.placeChildrenCompositional: the canvas content fills the content box.
+            innerW = ls.contentW;
+            innerH = ls.contentH;
+        }
         for (int ccid : ls.canvasContentIds) {
             ctx.setComponentDimension(ccid, innerW, innerH, m.x, m.y);
             LTRACE("    storeDim canvasContent cid=%d w=%.1f h=%.1f\n", ccid, innerW, innerH);
         }
+    }
+
+    else if (cid != -1 && gCompositional) {
+        // Never measured (inside a container that was GONE from the start): the reference still
+        // has the component, at its inflated bounds, and it reports its ancestors' visibility.
+        if (!ctx.getComponentDimension(cid)) ctx.setComponentDimension(cid, 0, 0, 0, 0);
+        const int effVis = combineVisibility(savedAncestorVis, VIS_VISIBLE);
+        ctx.setComponentLayoutVisibility(cid, effVis);
+        gAncestorVis = effVis;
     }
 
     // A StateLayout's current state last, so that where states share ids its bounds (and
@@ -2868,11 +3139,29 @@ static void storeMeasuredDimensions(Operation* op, RemoteContext& ctx, MeasurePa
         ? stateAt(ls, static_cast<StateLayout*>(op)->measuredIndex) : nullptr;
     const bool goneSub = cid != -1 && measure.contains(cid) && measure.get(cid).isGone();
     if (goneSub) gGoneDepth++;
+    std::vector<Operation*> sharedHere;
+    if (cur && gCompositional && cacheFor(ctx).cmAnims[op].sharedRefreshed) {
+        // setSharedStateLayout: the animated components of every state, by animation id.
+        std::unordered_map<int, bool> inCurrent;
+        std::vector<Operation*> an;
+        collectAnimated(cur, ctx, an);
+        for (auto* c : an) inCurrent[animationIdOf(c, ctx)] = true;
+        for (auto* pane : ls.layoutChildren) {
+            std::vector<Operation*> pan;
+            collectAnimated(pane, ctx, pan);
+            for (auto* c : pan) {
+                if (!inCurrent.count(animationIdOf(c, ctx))) continue;
+                gSharedAncestorVis[c] = gAncestorVis;
+                sharedHere.push_back(c);
+            }
+        }
+    }
     for (auto* child : ls.layoutChildren) {
         if (child != cur) storeMeasuredDimensions(child, ctx, measure);
     }
     if (cur) storeMeasuredDimensions(cur, ctx, measure);
     if (goneSub) gGoneDepth--;
+    for (auto* c : sharedHere) gSharedAncestorVis.erase(c);
 }
 
 // ── Paint background modifier ────────────────────────────────────────
@@ -3026,7 +3315,7 @@ static void collapsedWrapSize(const LayoutState& ls, RemoteContext& ctx, Measure
 static void measureCollapsibleChildren(const LayoutState& ls, PaintContext* pc, RemoteContext& ctx,
                                        MeasurePass& measure, int axis, float mainMax,
                                        float crossMax, float& measuredW, float& measuredH,
-                                       bool hasHWrap, bool hasVWrap) {
+                                       bool hasHWrap, bool hasVWrap, bool& selfGone) {
     const int sameKind = axis == 0 ? 230 : 233;
     auto measureAll = [&](float mMax, float cMax, const std::vector<char>* dropped) {
         float cur = mMax;
@@ -3057,6 +3346,19 @@ static void measureCollapsibleChildren(const LayoutState& ls, PaintContext* pc, 
     float fullCross = axis == 0 ? measuredH : measuredW;
     measureAll(fullMain, fullCross, &dropped);
     collapseChildren(ls, ctx, measure, mainMax, axis);
+    // A collapsible with nothing to show is GONE itself: the reference's second pass
+    // (internalLayoutMeasure) finds no child kept; wrapping its main axis, it also is when what
+    // it keeps takes no room (computeWrapSize).
+    float keptMain = 0;
+    int kept = 0;
+    for (auto* child : ls.layoutChildren) {
+        int cid = getComponentId(child);
+        if (cid == -1 || !measure.contains(cid)) continue;
+        auto& cm = measure.get(cid);
+        if (!cm.isGone()) { keptMain += axis == 0 ? cm.w : cm.h; kept++; }
+    }
+    const bool mainWrap = axis == 0 ? hasHWrap : hasVWrap;
+    selfGone = kept == 0 || (mainWrap && std::min(mainMax, keptMain) <= 0);
     collapsedWrapSize(ls, ctx, measure, axis, mainMax, hasHWrap, hasVWrap, measuredW, measuredH);
 }
 
@@ -3380,12 +3682,21 @@ static void paintTextContent(Operation* op, RemoteContext& ctx, PaintContext* pc
 
         float contentW = m.w - ls.paddingLeft - ls.paddingRight;
         float contentH = m.h - ls.paddingTop - ls.paddingBottom;
+        if (gCompositional && ls.hasFrames) { contentW = ls.contentW; contentH = ls.contentH; }
         float lineH = pc->measureTextHeight(text, fsize);
         const float lsPx = tLetterSpacing * fsize;
         float fullW = pc->measureTextWidth(text, fsize) + lsPx * utf8Count(text);
         float ascent = pc->measureTextAscent(text, fsize);
+        // TextInputLayout.paintHint draws the hint unclipped, at the bound text's origin even
+        // when the text is GONE and was never measured (COMPOSITIONAL_MEASURE gives it no size).
+        int overflow = tOverflow;
+        if (hintOf && gCompositional) {
+            overflow = 2;   // VISIBLE
+            contentW = std::max(contentW, 0.0f);
+            contentH = std::max(contentH, 0.0f);
+        }
         paintTextLines(pc, tid, text, fsize, contentW, contentH, lineH, fullW, ascent,
-                       tAlign, tMaxLines, tOverflow, lsPx, tLineAdd, tLineMul, tUnderline, tStrike);
+                       tAlign, tMaxLines, overflow, lsPx, tLineAdd, tLineMul, tUnderline, tStrike);
         pc->restorePaint();
     }
 }
@@ -3473,7 +3784,7 @@ static void paintLayoutComponent(Operation* op, RemoteContext& ctx, MeasurePass&
     // settled-GONE component is skipped here.
     // Component.paint: `if (isGone() || isInvisible()) return;` — an INVISIBLE component
     // keeps its space but draws nothing (nor do its children).
-    if (m.isGone() || m.visibility == VIS_INVISIBLE) return;
+    if (m.isGone() || m.isInvisible()) return;
 
     // A CUSTOM enter/exit animation: the visibility function draws the component this frame
     // (AnimateMeasure.executeCustomAnimation), from the parent's origin, with
@@ -3487,11 +3798,17 @@ static void paintLayoutComponent(Operation* op, RemoteContext& ctx, MeasurePass&
         const float x = std::floor(m.x), y = std::floor(m.y);
         const float w = std::ceil(m.x - x + m.w), h = std::ceil(m.y - y + m.h);
         const float vals[6] = {progress, w, h, x, y, (float)cid};
+        // The arguments keep their values after the call (where the reference's documents read
+        // the progress), unless the function is already running (a nested call): then the
+        // caller's are restored (executeCustomAnimation: fn.getExecutionDepth() > 0).
+        static thread_local int sCustomDepth = 0;
+        const bool nested = sCustomDepth > 0 || !gCompositional;   // (always restored before v5)
         std::vector<float> saved;
         for (size_t i = 0; i < fn->args.size() && i < 6; i++) {
-            saved.push_back(ctx.getFloat(fn->args[i]));
+            if (nested) saved.push_back(ctx.getFloat(fn->args[i]));
             ctx.loadFloat(fn->args[i], vals[i]);
         }
+        struct DepthScope { DepthScope() { sCustomDepth++; } ~DepthScope() { sCustomDepth--; } } depthScope;
         // DrawContent.paint: saveLayer with the current paint (its alpha), then the component.
         std::function<void()> draw = [&]() {
             float a = pc->currentPaintAlpha();
@@ -3617,7 +3934,71 @@ static void paintLayoutComponent(Operation* op, RemoteContext& ctx, MeasurePass&
     // after a padding is inset. The paddings' translation is then backed out, and the
     // content is placed at the summed padding.
     int offsetsPushed = 0;
-    {
+    if (gCompositional && ls.hasFrames && op->opcode() != 217) {
+        // ComponentModifiers.paintCompositional: each paintable modifier drawn in its own
+        // layout frame, moved by the offsets before it; the content at the content frame's
+        // origin moved by every offset (LayoutComponent.resolveContentFrame).
+        float offX = 0.0f, offY = 0.0f;
+        // ComponentModifiers.layoutCompositional: while an animation resizes the component,
+        // the decorators' frames follow the presented size.
+        float animDw = 0.0f, animDh = 0.0f;
+        {
+            auto ait = cacheFor(ctx).cmAnims.find(op);
+            if (ait != cacheFor(ctx).cmAnims.end() && ait->second.hasAnim
+                && (m.w != ait->second.lw || m.h != ait->second.lh)) {
+                animDw = m.w - ait->second.lw;
+                animDh = m.h - ait->second.lh;
+            }
+        }
+        for (size_t i = 0; i < ls.mods.size(); i++) {
+            Operation* mod = ls.mods[i];
+            int moc = mod->opcode();
+            if (moc == 221) {
+                float dx, dy;
+                cmOffset(mod, ctx, dx, dy);
+                offX += dx;
+                offY += dy;
+                continue;
+            }
+            if (moc != 55 && moc != 107 && moc != 108 && moc != 109 && moc != 54 && moc != 229
+                && moc != 59 && moc != 83) continue;
+            float fx = ls.frames[i * 4] + offX, fy = ls.frames[i * 4 + 1] + offY;
+            float fw = std::max(0.0f, ls.frames[i * 4 + 2] + animDw);
+            float fh = std::max(0.0f, ls.frames[i * 4 + 3] + animDh);
+            pc->matrixTranslate(fx, fy);
+            switch (moc) {
+                case 55: paintBackground(static_cast<ModifierBackground*>(mod), pc, ctx, fw, fh); break;
+                case 107: paintBorder(static_cast<ModifierBorder*>(mod), pc, ctx, fw, fh); break;
+                case 108: pc->clipRect(0, 0, fw, fh); break;
+                case 109: pc->clipPath(static_cast<ModifierClipPath*>(mod)->pathId, 2); break;
+                case 54: {
+                    auto* rc = static_cast<ModifierRoundedClipRect*>(mod);
+                    pc->roundedClipRect(fw, fh, rc->oTopStart * gDpScale, rc->oTopEnd * gDpScale,
+                                        rc->oBottomStart * gDpScale, rc->oBottomEnd * gDpScale);
+                    break;
+                }
+                case 229: paintRipple(ls, pc, ctx, fw, fh); break;
+                case 59: {
+                    auto* c = static_cast<ModifierClick*>(mod);
+                    paintRippleAt(c->rippleStart, c->rippleX, c->rippleY, pc, ctx, fw, fh);
+                    break;
+                }
+                case 83: {
+                    auto* c = static_cast<ModifierMultiClick*>(mod);
+                    paintRippleAt(c->rippleStart, c->rippleX, c->rippleY, pc, ctx, fw, fh);
+                    break;
+                }
+                default: break;
+            }
+            pc->matrixTranslate(-fx, -fy);
+        }
+        float cx = 0.0f, cy = 0.0f;
+        cmContentLiveOrigin(ls, ctx, cx, cy);
+        pc->matrixTranslate(cx, cy);
+        ctx.pushTranslate(cx, cy);
+        contentPushed++;
+        for (int id : ls.canvasContentIds) ctx.setComponentRoot(id, ctx.mTranslateX, ctx.mTranslateY);
+    } else {
         float tx = 0.0f, ty = 0.0f;
         float dw = m.w, dh = m.h;
         // StateLayout.paint paints its states only, not its own modifiers.
@@ -3698,6 +4079,9 @@ static void paintLayoutComponent(Operation* op, RemoteContext& ctx, MeasurePass&
         float scrollPos = Utils::isVariable(ls.scrollPosition) || !ls.scrollOp
                 ? resolveVar(ls.scrollPosition, ctx)
                 : static_cast<ModifierScroll*>(ls.scrollOp)->scrollOffset;
+        // ScrollModifierOperation.paint (compositional): the position held in [0, max].
+        if (gCompositional && ls.scrollOp)
+            scrollPos = std::max(0.0f, std::min(static_cast<ModifierScroll*>(ls.scrollOp)->maxScroll, scrollPos));
         if (ls.scrollDirection == 0) {
             pc->matrixTranslate(0, -scrollPos);  // vertical scroll
             ctx.pushTranslate(0, -scrollPos);
@@ -3783,9 +4167,14 @@ static void paintLayoutComponent(Operation* op, RemoteContext& ctx, MeasurePass&
             }
         }
 
-        // Layout manager: paint children at their positioned locations
-        for (auto* child : ls.layoutChildren) {
-            paintLayoutComponent(child, ctx, measure);
+        // Layout manager: paint children at their positioned locations (COMPOSITIONAL_MEASURE:
+        // in z-index order, LayoutComponent.getSortedZIndexChildren).
+        if (gCompositional) {
+            for (auto* child : cmPaintOrder(ctx, ls.layoutChildren)) paintLayoutComponent(child, ctx, measure);
+        } else {
+            for (auto* child : ls.layoutChildren) {
+                paintLayoutComponent(child, ctx, measure);
+            }
         }
 
         if (oc == 60) {
@@ -4030,6 +4419,17 @@ void LayoutRoot::apply(RemoteContext& context) {
     gDensity = (context.mDensity > 0 && !std::isnan(context.mDensity)) ? context.mDensity : 1.0f;
     gDensityBehavior = context.mDensityBehavior;
     gDpScale = gDensityBehavior == 2 ? gDensity : 1.0f;
+    // The measure policy: COMPOSITIONAL_MEASURE from measure version 5 (the default) on
+    // (LayoutManager.getMeasurePolicy). The viewport starts as the window
+    // (RootLayoutComponent.layout: mViewportWidth / Height).
+    struct PolicyScope {
+        bool c; float vw, vh;
+        PolicyScope() : c(gCompositional), vw(gViewportW), vh(gViewportH) {}
+        ~PolicyScope() { gCompositional = c; gViewportW = vw; gViewportH = vh; }
+    } policyScope;
+    gCompositional = context.mMeasureVersion >= 5;
+    gViewportW = context.mWidth;
+    gViewportH = context.mHeight;
     {
         auto& cache = cacheFor(context);
         if (cache.dpScale != gDpScale || cache.density != gDensity) {
@@ -4092,7 +4492,11 @@ void LayoutRoot::apply(RemoteContext& context) {
     }
     if (layoutChildren.empty()) {
         LTRACE("  No layout children found, falling back to direct apply\n");
+        // Draw operations straight under the root (a macro's expansion): their variables are
+        // resolved first, as any canvas operation's. Painted unresolved, a rect whose corner
+        // is a variable drew from NaN, i.e. nothing.
         for (auto& child : mChildren) {
+            if (child->isVariableSupport() && child->isDirty()) { child->updateVariables(context); child->markNotDirty(); }
             child->apply(context);
         }
         return;
@@ -4148,6 +4552,12 @@ void LayoutRoot::apply(RemoteContext& context) {
             applyDataOps(layoutChild, context);
             context.setMode(ContextMode::PAINT);
 
+            if (gCompositional) {
+                // The compositional measure places the children itself: measured again (a
+                // new pass, so nothing is reused) for what reads the published sizes.
+                gMeasurePassId++;
+                measureComponent(layoutChild, pc, context, 0, maxW, 0, maxH, measure);
+            }
             layoutComponent(layoutChild, context, measure);
             gCountLayoutOverflow = true;    // the settled layout: what a host would show
             storeMeasuredDimensions(layoutChild, context, measure);
@@ -4158,6 +4568,16 @@ void LayoutRoot::apply(RemoteContext& context) {
 
         // Layout-animation pass: blend measured bounds toward targets over time.
         double animTime = context.getAnimationTime();
+        if (gCompositional) {
+            // Component.layout → applyCompositionalLayout down the tree, then the pre-paint
+            // tick (tickAnimationsCompositional); the presented bounds are what is stored.
+            const int64_t nowMs = (int64_t) std::llround(animTime * 1000.0);
+            gCmRelayout = false;
+            for (auto* layoutChild : layoutChildren) cmApplyLayoutTree(layoutChild, nullptr, context, measure, nowMs);
+            for (auto* layoutChild : layoutChildren) cmTickTree(layoutChild, context, measure, nowMs, maxW, maxH);
+            if (gCmRelayout) sSawActiveAnim = true;
+            for (auto* layoutChild : layoutChildren) storeMeasuredDimensions(layoutChild, context, measure);
+        } else
         for (auto* layoutChild : layoutChildren) {
             animateLayoutTree(layoutChild, context, measure, animTime);
             // The bounds shown, mid-animation included, are the component's bounds (the

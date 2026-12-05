@@ -56,6 +56,11 @@ public:
     // 0 = use real system clock.
     void setFixedTimeMs(int64_t ms) { mFixedTimeMs = ms; }
 
+    // Test hook (the conformance driver): the calendar slots (time of day, date, offset) are
+    // written by the first time update only, as the reference's headless harness reads its
+    // clock when the document is built; later updates move the animation time alone.
+    void setCalendarAtLoadOnly(bool v) { mCalendarAtLoadOnly = v; }
+
     // Touch dispatch — routes events to registered TouchListener operations
     void touchDown(RemoteContext& context, float x, float y);
     void touchDrag(RemoteContext& context, float x, float y);
@@ -71,6 +76,8 @@ public:
     int getHeight() const { return mHeight; }
     /** DOC_DENSITY_BEHAVIOR (header key 27): 0 legacy, 1 pixels, 2 dp. */
     int getDensityBehavior() const { return mDensityBehavior; }
+    /** FEATURE_MEASURE_VERSION (header key 17); absent: 5, COMPOSITIONAL_MEASURE. */
+    int getMeasureVersion() const { return mMeasureVersion; }
 
     // Layout optimizations (Java CoreDocument.OPTIMIZATION_*): a bit mask, all on by default;
     // the header's FEATURE_OPTIMIZATION_LEVEL (28) can narrow it.
@@ -143,6 +150,7 @@ private:
     std::vector<Operation*> mTouchTargets;
     int mCurrentId = 0;
     int mDensityBehavior = 0;
+    int mMeasureVersion = 5;   // LayoutManager.DEFAULT_MEASURE_TYPE
     int mOptimizationLevel = OPTIMIZATION_ALL;
     LayoutAnimStore mAnimStore;
     int mWidth = 600;
@@ -154,6 +162,8 @@ private:
     // -1 means "not pinned". It cannot be 0: epoch 0 is a legitimate instant to
     // pin to, and a >0 test silently left the wall clock running for it.
     int64_t mFixedTimeMs = -1;
+    bool mCalendarAtLoadOnly = false;
+    bool mCalendarWritten = false;
     // Epoch-millis of the first frame, so animation time can be measured from playback start
     // rather than from the epoch. -1 until the first updateTimeVariables.
     int64_t mAnimationStartMs = -1;
