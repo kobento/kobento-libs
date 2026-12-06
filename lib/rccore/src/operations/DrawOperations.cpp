@@ -297,7 +297,9 @@ void DrawTextAnchored::updateVariables(RemoteContext& context) {
     oX = Utils::resolveFloat(x, context);
     oY = Utils::resolveFloat(y, context);
     oPanX = Utils::resolveFloat(panX, context);
-    oPanY = Utils::resolveFloat(panY, context);
+    // A literal NaN panY (id 0) means baseline-only placement and stays NaN; only a variable
+    // id resolves (DrawTextAnchored.updateVariables, aosp/4492735).
+    oPanY = (std::isnan(panY) && Utils::idFromNan(panY) > 0) ? Utils::resolveFloat(panY, context) : panY;
 }
 
 void DrawTextAnchored::apply(RemoteContext& context) {

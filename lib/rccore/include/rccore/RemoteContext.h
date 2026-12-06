@@ -91,6 +91,9 @@ public:
     // 1 pixels, 2 dp (layout dimensions, padding, spacing, borders, clips, offsets and
     // constant font sizes are multiplied by mDensity). Copied in by CoreDocument.
     int mDensityBehavior = 0;
+    // The document clock's current time, epoch milliseconds (RemoteContext.getClock().millis()),
+    // as the last CoreDocument::updateTimeVariables read it.
+    int64_t mClockMillis = 0;
     // The document's measure version (CoreDocument.getMeasureVersion, FEATURE_MEASURE_VERSION):
     // 5 and above lay out with COMPOSITIONAL_MEASURE, below with the earlier policies.
     int mMeasureVersion = 5;
@@ -370,7 +373,14 @@ public:
         // A canvas content's position in the document (getLocationInWindow), recorded by
         // the paint pass: ancestors' positions, paddings and scrolls included.
         float rootX = 0, rootY = 0; bool hasRoot = false;
+        // The scroll its last paint drew its content at (LayoutComponent.getScrollX / Y: 0, or
+        // the negated position of its scroll or marquee modifier).
+        float scrollX = 0, scrollY = 0;
     };
+    void setComponentScroll(int componentId, float sx, float sy) {
+        auto& d = mComponentDims[componentId];
+        d.scrollX = sx; d.scrollY = sy;
+    }
     void setComponentRoot(int componentId, float x, float y) {
         auto& d = mComponentDims[componentId];
         d.rootX = x; d.rootY = y; d.hasRoot = true;

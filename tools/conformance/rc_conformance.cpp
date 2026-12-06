@@ -5,8 +5,9 @@
 // document at a time and answers requests, one per line on stdin, one JSON line on stdout:
 //
 //   font <path>                         every text run in this font (the corpus' Ahem)
+//   textmetrics <ahem|native>           CoreText measured by the closed-form model, or the font
 //   open <w> <h> <density> <base64>     load a document; w/h 0 = the document's size
-//   paint <frames> <anim 0|1|-1> <seconds|nan>
+//   paint <frames> <anim 0|1|-1> <seconds|nan> [clockMillis]   (a held warm-up clock)
 //   resize <w> <h> <frames> <anim 0|1|-1>
 //   time <seconds>                      set the animation time, paint once
 //   advance <millis>                    move time on, paint twice
@@ -14,10 +15,16 @@
 //   theme <code>                        -3 light, -2 dark, -1 unspecified; paint once
 //   clock <epochMillis>                 rebuild the document against a frozen clock, paint twice
 //   gesture <kind> <x> <y> <dx> <dy> <repaint 0|1>   → {"handled": bool}
-//   ops                                 every operation: opcode, component id, depth, bounds
+//   ops                                 every operation: opcode, component id, depth, bounds, scroll
+//                                       (and a path tween's output id)
 //   value <float|int|color|text|matrix|list|data> <id>
 //   named <name>                        the id and type of a named variable
 //   particles                           the first particle system's particles
+//   paths                               the path ids the path cache holds
+//   textruns                            the last frame's text runs: glyph origins in device space
+//   branches                            each conditional's last paint (trace:branches)
+//   records                             decoded records: semantics, animation specs, uniforms,
+//                                       impulses, components
 //   actions                             the host actions received so far
 //   drawlog                             the last frame's drawing calls (draw_log vocabulary)
 //   raster                              the frame: {"width","height","rgba": base64}
@@ -38,10 +45,12 @@
 #include "include/core/SkImageInfo.h"
 #include "include/core/SkSurface.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -149,6 +158,13 @@ public:
     void clipPath(int id, int op) override { log.push_back("clipPath"); SkiaPaintContext::clipPath(id, op); }
 };
 
+void resetBranches(const std::vector<std::unique_ptr<rccore::Operation>>& ops) {
+    for (const auto& op : ops) {
+        if (auto* c = dynamic_cast<rccore::ConditionalOp*>(op.get())) c->resetTrace();
+        resetBranches(op->mChildren);
+    }
+}
+
 struct Player {
     std::vector<uint8_t> bytes;
     std::unique_ptr<rccore::CoreDocument> doc;
@@ -161,6 +177,7 @@ struct Player {
     double timeMs = 0;
     int64_t clockBase = kBaseEpochMs;
     std::vector<std::pair<std::string, std::string>> actions;
+    std::vector<rcskia::SkiaPaintContext::TextRunRecord> textRuns;   // the last frame's
 
     void build(int w, int h) {
         doc = std::make_unique<rccore::CoreDocument>();
@@ -177,6 +194,7 @@ struct Player {
         ctx = std::make_unique<rccore::RemoteContext>();
         pc = std::make_unique<RecordingPaintContext>(*ctx, surface->getCanvas());
         ctx->setPaintContext(pc.get());
+        pc->onTextRun = [this](const rcskia::SkiaPaintContext::TextRunRecord& r) { textRuns.push_back(r); };
         ctx->setDocument(doc.get());
         ctx->mWidth = static_cast<float>(W);
         ctx->mHeight = static_cast<float>(H);
@@ -195,6 +213,8 @@ struct Player {
         doc->setFixedTimeMs(clockBase + static_cast<int64_t>(std::llround(timeMs)));
         surface->getCanvas()->clear(SK_ColorTRANSPARENT);
         pc->log.clear();
+        textRuns.clear();
+        resetBranches(doc->getOperations());
         doc->paint(*ctx, theme);
     }
 
@@ -222,6 +242,7 @@ void walkOps(const std::vector<std::unique_ptr<rccore::Operation>>& ops, int dep
         if (!first) out += ",";
         first = false;
         out += "{\"op\":" + std::to_string(op->opcode()) + ",\"name\":" + jstr(op->name()) + ",\"depth\":" + std::to_string(depth);
+        if (auto* t = dynamic_cast<const rccore::PathTweenOp*>(op.get())) out += ",\"outId\":" + std::to_string(t->outId);
         int cid = op->getOpComponentId();
         if (cid != -1) {
             out += ",\"id\":" + std::to_string(cid);
@@ -231,6 +252,8 @@ void walkOps(const std::vector<std::unique_ptr<rccore::Operation>>& ops, int dep
                 out += ",\"x\":" + jnum(d.x) + ",\"y\":" + jnum(d.y) + ",\"w\":" + jnum(d.w) + ",\"h\":" + jnum(d.h) +
                        ",\"visible\":" + (d.visible ? "true" : "false") +
                        ",\"layoutVisibility\":" + std::to_string(d.layoutVisibility);
+                if (d.scrollX != 0) out += ",\"scrollX\":" + jnum(d.scrollX);
+                if (d.scrollY != 0) out += ",\"scrollY\":" + jnum(d.scrollY);
             }
         }
         out += "}";
@@ -254,6 +277,51 @@ const rccore::NamedVariable* findNamed(const std::vector<std::unique_ptr<rccore:
     return nullptr;
 }
 
+void collectPathIds(const std::vector<std::unique_ptr<rccore::Operation>>& ops, std::vector<int>& ids) {
+    for (const auto& op : ops) {
+        int id = -1;
+        if (auto* t = dynamic_cast<const rccore::PathTweenOp*>(op.get())) id = t->outId;
+        else if (auto* d = dynamic_cast<const rccore::PathDataOp*>(op.get())) id = d->idAndWinding & 0xFFFFFF;
+        else if (auto* c = dynamic_cast<const rccore::PathCreateOp*>(op.get())) id = c->id;
+        else if (auto* a = dynamic_cast<const rccore::PathAppendOp*>(op.get())) id = a->id;
+        else if (auto* e = dynamic_cast<const rccore::PathExpressionOp*>(op.get())) id = e->id;
+        else if (auto* m = dynamic_cast<const rccore::PathCombineOp*>(op.get())) id = m->outId;
+        if (id != -1 && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+        collectPathIds(op->mChildren, ids);
+    }
+}
+
+// trace:branches: each conditional with its path, the sibling index among the conditionals
+// of its nesting ("3", "3.0").
+void collectBranches(const std::vector<std::unique_ptr<rccore::Operation>>& ops, const std::string& prefix,
+                     std::string& out, bool& first) {
+    static const char* kTypes[] = {"eq", "neq", "lt", "lte", "gt", "gte", "changed"};
+    int i = 0;
+    for (const auto& op : ops) {
+        if (auto* c = dynamic_cast<const rccore::ConditionalOp*>(op.get())) {
+            std::string path = prefix.empty() ? std::to_string(i) : prefix + "." + std::to_string(i);
+            i++;
+            out += std::string(first ? "" : ",") + "{\"path\":" + jstr(path) + ",\"type\":" +
+                   jstr(c->type >= 0 && c->type < 7 ? kTypes[c->type] : std::to_string(c->type)) +
+                   ",\"a\":" + jnum(std::isnan(c->a) ? c->lastA : c->a) + ",\"b\":" + jnum(std::isnan(c->b) ? c->lastB : c->b) +
+                   ",\"executed\":" + (c->executed ? "true" : "false") +
+                   ",\"executedChildOps\":" + std::to_string(c->executedChildOps) + "}";
+            first = false;
+            collectBranches(op->mChildren, path, out, first);
+        } else {
+            collectBranches(op->mChildren, prefix, out, first);
+        }
+    }
+}
+
+template <class T, class F>
+void eachOp(const std::vector<std::unique_ptr<rccore::Operation>>& ops, F&& f) {
+    for (const auto& op : ops) {
+        if (auto* t = dynamic_cast<T*>(op.get())) f(t);
+        eachOp<T>(op->mChildren, f);
+    }
+}
+
 void holdParticles(const std::vector<std::unique_ptr<rccore::Operation>>& ops, bool hold) {
     for (const auto& op : ops) {
         if (auto* pc = dynamic_cast<rccore::ParticlesCreateOp*>(op.get())) pc->mHoldSeed = hold;
@@ -269,6 +337,13 @@ std::string handle(Player& p, const std::string& line) {
         std::string path;
         in >> path;
         return rcskia::SkiaPaintContext::forceTypefaceFromFile(path.c_str()) ? "{\"ok\":true}" : "{\"error\":\"the font does not load\"}";
+    }
+    if (cmd == "textmetrics") {
+        // The gold's text_metrics: "ahem" measures CoreText with the closed-form model.
+        std::string policy;
+        in >> policy;
+        rccore::setClosedFormTextMetrics(policy == "ahem");
+        return "{\"ok\":true}";
     }
     if (cmd == "open") {
         int w, h;
@@ -288,10 +363,18 @@ std::string handle(Player& p, const std::string& line) {
     if (!p.doc) return "{\"error\":\"no document\"}";
     if (cmd == "paint") {
         int frames, anim;
-        std::string secs;
-        in >> frames >> anim >> secs;
+        std::string secs, clock;
+        in >> frames >> anim >> secs >> clock;
         setAnim(anim);
         if (secs != "nan") p.timeMs = std::atof(secs.c_str()) * 1000.0;
+        if (!clock.empty() && clock != "nan") {
+            // Warm-up frames on a held clock (the reference's WARM_UP_START_MILLIS, a second
+            // before a frame sequence's base): what latches its first painted time (a marquee)
+            // is then on the sequence's axis.
+            p.timeMs = std::atof(clock.c_str());
+            for (int f = 0; f < frames; f++) p.frame();
+            return "{\"ok\":true}";
+        }
         for (int f = 0; f < frames; f++) {
             if (f > 0) p.timeMs += kFrameMs;
             p.frame();
@@ -356,7 +439,9 @@ std::string handle(Player& p, const std::string& line) {
         int repaint;
         in >> kind >> x >> y >> dx >> dy >> repaint;
         bool handled = false;
-        if (kind == "click" || kind == "longPress" || kind == "doubleClick") handled = p.doc->onClick(*p.ctx, x, y);
+        if (kind == "click") handled = p.doc->onClick(*p.ctx, x, y);
+        else if (kind == "longPress") handled = p.doc->onLongPress(*p.ctx, x, y);
+        else if (kind == "doubleClick") handled = p.doc->onDoubleClick(*p.ctx, x, y);
         else if (kind == "touch_down") { p.doc->touchDown(*p.ctx, x, y); handled = true; }
         else if (kind == "touch_drag") { p.doc->touchDrag(*p.ctx, x, y); handled = true; }
         else if (kind == "touch_up") { p.doc->touchUp(*p.ctx, x, y, dx, dy); handled = true; }
@@ -393,6 +478,109 @@ std::string handle(Player& p, const std::string& line) {
         std::string out = "{\"value\":[";
         for (size_t i = 0; i < v->size(); i++) out += (i ? "," : "") + jnum((*v)[i]);
         return out + "]}";
+    }
+    if (cmd == "textruns") {
+        std::string out = "{\"value\":[";
+        for (size_t i = 0; i < p.textRuns.size(); i++) {
+            const auto& r = p.textRuns[i];
+            out += std::string(i ? "," : "") + "{\"kind\":" + jstr(r.kind) + ",\"text\":" + jstr(r.text) + ",\"glyphs\":[";
+            for (size_t j = 0; j < r.glyphs.size(); j++)
+                out += std::string(j ? "," : "") + "[" + jnum(r.glyphs[j].x) + "," + jnum(r.glyphs[j].y) + "," + jnum(r.glyphs[j].rotationDeg) + "]";
+            out += "]";
+            if (r.hasOrigin) out += ",\"origin\":[" + jnum(r.originX) + "," + jnum(r.originY) + "]";
+            out += "}";
+        }
+        return out + "]}";
+    }
+    if (cmd == "branches") {
+        std::string out = "{\"value\":[";
+        bool first = true;
+        collectBranches(p.doc->getOperations(), "", out, first);
+        return out + "]}";
+    }
+    if (cmd == "records") {
+        // The decoded operation records: {"semantics", "animation_specs", "uniforms", "impulses",
+        // "components"}; components are each component in document order, with its kind, its
+        // declared animation id, whether it has a component below it and its own ANIMATION_SPEC.
+        const auto& ops = p.doc->getOperations();
+        std::string out = "{\"semantics\":[";
+        bool first = true;
+        eachOp<rccore::AccessibilitySemantics>(ops, [&](rccore::AccessibilitySemantics* s) {
+            out += std::string(first ? "" : ",") + "{\"contentDescriptionId\":" + std::to_string(s->contentDescriptionId) +
+                   ",\"role\":" + std::to_string(s->role) + ",\"textId\":" + std::to_string(s->textId) +
+                   ",\"stateDescriptionId\":" + std::to_string(s->stateDescriptionId) + ",\"mode\":" + std::to_string(s->mode) +
+                   ",\"enabled\":" + (s->enabled ? "true" : "false") + ",\"clickable\":" + (s->clickable ? "true" : "false") + "}";
+            first = false;
+        });
+        auto spec = [](const rccore::AnimationSpec* a) {
+            return "{\"animationId\":" + std::to_string(a->animationId) + ",\"motionDuration\":" + jnum(a->motionDuration) +
+                   ",\"motionEasingType\":" + std::to_string(a->motionEasingType) + ",\"visibilityDuration\":" + jnum(a->visibilityDuration) +
+                   ",\"visibilityEasingType\":" + std::to_string(a->visibilityEasingType) +
+                   ",\"enterAnimation\":" + std::to_string(a->enterAnimation & 0xFF) + ",\"exitAnimation\":" + std::to_string(a->exitAnimation & 0xFF) +
+                   ",\"animationEnabled\":" + (a->animationId != 0 ? "true" : "false") + "}";
+        };
+        out += "],\"animation_specs\":[";
+        first = true;
+        eachOp<rccore::AnimationSpec>(ops, [&](rccore::AnimationSpec* a) { out += (first ? "" : ",") + spec(a); first = false; });
+        out += "],\"uniforms\":{";
+        first = true;
+        eachOp<rccore::ShaderData>(ops, [&](rccore::ShaderData* sd) {
+            out += std::string(first ? "" : ",") + jstr(std::to_string(sd->shaderID)) + ":{";
+            bool f2 = true;
+            auto name = [&](const std::string& n) { out += (f2 ? "" : ",") + jstr(n) + ":true"; f2 = false; };
+            for (const auto& u : sd->floatUniforms) name(u.name);
+            for (const auto& u : sd->intUniforms) name(u.name);
+            for (const auto& u : sd->bitmapUniforms) name(u.name);
+            out += "}";
+            first = false;
+        });
+        out += "},\"impulses\":[";
+        first = true;
+        eachOp<rccore::ImpulseOperationOp>(ops, [&](rccore::ImpulseOperationOp* im) {
+            out += std::string(first ? "" : ",") + "{\"duration\":" + jnum(im->duration()) + ",\"startAt\":" + jnum(im->startAt()) + "}";
+            first = false;
+        });
+        out += "],\"components\":[";
+        first = true;
+        std::function<bool(const std::vector<std::unique_ptr<rccore::Operation>>&)> comps =
+            [&](const std::vector<std::unique_ptr<rccore::Operation>>& list) {
+                bool any = false;
+                for (const auto& op : list) {
+                    if (op->getOpComponentId() == -1 || op->opcode() == 201 || op->opcode() == 207) {
+                        any |= comps(op->mChildren);
+                        continue;
+                    }
+                    any = true;
+                    const rccore::AnimationSpec* own = nullptr;
+                    for (const auto& c : op->mChildren)
+                        if (!own) own = dynamic_cast<const rccore::AnimationSpec*>(c.get());
+                    size_t at = out.size();
+                    std::string rec = std::string(first ? "" : ",") + "{\"op\":" + std::to_string(op->opcode()) +
+                                      ",\"id\":" + std::to_string(op->getOpComponentId()) +
+                                      ",\"animationId\":" + std::to_string(rccore::layoutDeclaredAnimationId(op.get()));
+                    first = false;
+                    out += rec;
+                    bool hasChildComponent = comps(op->mChildren);
+                    out.insert(at + rec.size(), std::string(",\"leaf\":") + (hasChildComponent ? "false" : "true") +
+                               (own ? ",\"spec\":" + spec(own) : std::string()) + "}");
+                }
+                return any;
+            };
+        comps(ops);
+        return out + "]}";
+    }
+    if (cmd == "paths") {
+        // The ids the path operations write that the path cache holds: {"<id>": {"present": true}}.
+        std::vector<int> ids;
+        collectPathIds(p.doc->getOperations(), ids);
+        std::string out = "{\"value\":{";
+        bool first = true;
+        for (int id : ids) {
+            if (!p.ctx->getPathData(id) && !p.pc->hasPath(id)) continue;
+            out += (first ? "" : ",") + jstr(std::to_string(id)) + ":{\"present\":true}";
+            first = false;
+        }
+        return out + "}}";
     }
     if (cmd == "particles") {
         auto* op = dynamic_cast<rccore::ParticlesCreateOp*>(findOp(p.doc->getOperations(), 161));

@@ -15,6 +15,7 @@
 #include "rccore/CoreDocument.h"
 
 #include <algorithm>
+#include <climits>
 #include <limits>
 #include <cmath>
 #include <cstdio>
@@ -306,7 +307,7 @@ void CoreTextOp::updateVariables(RemoteContext& context) {
 static bool isModifierOp(const Operation* op) {
     int oc = op->opcode();
     return oc == 16 || oc == 67 || oc == 55 || oc == 107 || oc == 58 ||
-           oc == 59 || oc == 108 || oc == 54 || oc == 211 || oc == 237 ||
+           oc == 59 || oc == 83 || oc == 108 || oc == 54 || oc == 211 || oc == 237 ||
            oc == 231 || oc == 232 || oc == 221 || oc == 223 || oc == 219 ||
            oc == 220 || oc == 225 || oc == 226 || oc == 229 || oc == 14 ||
            oc == 224 || oc == 235 || oc == 228 || oc == 238 || oc == 174 ||
@@ -349,6 +350,7 @@ static void inflateLayout(Operation* self, LayoutState& ls) {
     ls.animSpec = nullptr;
     ls.hasCollapsePriority = false;
     ls.mods.clear();
+    ls.marqueeOp = nullptr;
     ls.firstWidthMod = nullptr;
     ls.firstHeightMod = nullptr;
     ls.hasFrames = false;
@@ -524,6 +526,9 @@ static void inflateLayout(Operation* self, LayoutState& ls) {
                     ls.scrollOp = m;
                     break;
                 }
+                case 228:  // MarqueeModifier: the first one is the horizontal ScrollDelegate
+                    if (!ls.marqueeOp) ls.marqueeOp = child;
+                    break;
                 case 237: { // ModifierAlignBy
                     auto* m = static_cast<ModifierAlignBy*>(child);
                     ls.hasAlignBy = true;
@@ -617,6 +622,10 @@ static void inflateLayout(Operation* self, LayoutState& ls) {
                     }
                 }
             }
+        } else if (isLayoutComponent(child)) {
+            // A component written straight into its parent, without a content wrapper: a child
+            // all the same (LayoutComponent.inflate takes any Component in its list).
+            ls.layoutChildren.push_back(child);
         } else {
             // Data operations (TextData, constants, expressions, etc.)
             ls.dataOps.push_back(child);
@@ -1032,6 +1041,156 @@ static void drawSpaced(PaintContext* pc, const std::string& s, float x, float y,
 // or the unwrapped width) and height. Records the unwrapped width (lastTextW) and the ascent.
 // With maxWordW, only the widest whitespace-delimited word is measured into it (CoreText.
 // measureMaxWordWidth, the IntrinsicSize.Min width of a wrapping text).
+// ── The closed-form text model (setClosedFormTextMetrics) ─────────────
+static bool gClosedFormText = false;
+void setClosedFormTextMetrics(bool enabled) { gClosedFormText = enabled; }
+
+// PaintContext.layoutComplexText in the closed form: lines of at most floor(maxWidth /
+// (em + letterSpacing)) characters broken greedily at spaces (a longer word in chunks), the
+// lines past maxLines dropped and, for OVERFLOW_ELLIPSIS, "..." on the last; the widest line,
+// the lines' height and how many of them fit maxHeight.
+struct ClosedFormLayout { float w = 0, h = 0; int visibleLines = 0; };
+static ClosedFormLayout closedFormLayoutComplexText(const std::u32string& text, float fontSize, int overflow,
+                                                    int maxLines, float maxWidth, float maxHeight,
+                                                    float letterSpacing, float lineHeightAdd, float lineHeightMultiplier) {
+    const float charWidth = fontSize + letterSpacing;
+    const float lineHeight = fontSize * (lineHeightMultiplier > 0 ? lineHeightMultiplier : 1.0f) + lineHeightAdd;
+    long maxChars = maxWidth > 0 ? (long) std::floor(maxWidth / charWidth) : LONG_MAX;
+    if (maxChars < 1) maxChars = 1;
+    std::vector<std::u32string> lines;
+    auto split = [](const std::u32string& str, char32_t sep) {
+        std::vector<std::u32string> out;
+        size_t start = 0;
+        for (size_t i = 0; i <= str.size(); i++) {
+            if (i == str.size() || str[i] == sep) { out.push_back(str.substr(start, i - start)); start = i + 1; }
+        }
+        return out;
+    };
+    // A word longer than a line goes in chunks; its last short chunk starts the line.
+    auto place = [&](const std::u32string& word, std::u32string& cur) {
+        if ((long) word.size() <= maxChars) { cur += word; return; }
+        for (size_t off = 0; off < word.size();) {
+            size_t chunk = std::min<size_t>(maxChars, word.size() - off);
+            if (off + chunk == word.size() && (long) chunk < maxChars) cur += word.substr(off);
+            else lines.push_back(word.substr(off, chunk));
+            off += chunk;
+        }
+    };
+    for (const auto& para : split(text, U'\n')) {
+        if (para.empty()) { lines.emplace_back(); continue; }
+        std::u32string cur;
+        // String.split(" ") drops trailing empty strings.
+        auto words = split(para, U' ');
+        while (!words.empty() && words.back().empty()) words.pop_back();
+        for (const auto& word : words) {
+            if (cur.empty()) {
+                place(word, cur);
+            } else if ((long) (cur.size() + 1 + word.size()) <= maxChars) {
+                cur += U' ';
+                cur += word;
+            } else {
+                lines.push_back(cur);
+                cur.clear();
+                place(word, cur);
+            }
+        }
+        if (!cur.empty()) lines.push_back(cur);
+    }
+    if (maxLines > 0 && (long) lines.size() > maxLines) {
+        lines.resize(maxLines);
+        if (overflow == 3) {
+            auto& last = lines.back();
+            if ((long) last.size() + 3 <= maxChars) last += U"...";
+            else last = last.substr(0, std::min<size_t>(last.size(), (size_t) std::max(0L, maxChars - 3))) + U"...";
+        }
+    }
+    ClosedFormLayout r;
+    for (const auto& l : lines) r.w = std::max(r.w, l.size() * charWidth);
+    r.h = lines.size() * lineHeight;
+    int count = 0;
+    for (size_t i = 0; i < lines.size(); i++) if ((i + 1) * lineHeight <= maxHeight) count++;
+    if (count == 0 && !lines.empty() && maxHeight > 0) count = 1;
+    r.visibleLines = std::min((int) lines.size(), count);
+    return r;
+}
+
+static std::u32string toU32(const std::string& s) {
+    std::u32string out;
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = s[i];
+        int n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+        char32_t cp = n == 1 ? c : n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
+        for (int k = 1; k < n && i + k < s.size(); k++) cp = (cp << 6) | (s[i + k] & 0x3F);
+        out += cp;
+        i += n;
+    }
+    return out;
+}
+
+// CoreText.measure (and its textLayout) over the closed-form model: bounds [w, h] of the text
+// at `fontSize` within maxWidth x maxHeight; the font size autosize picks when it is on.
+static void closedFormCoreTextMeasure(const CoreTextOp* ct, const std::string& utf8, float fontSize,
+                                      float maxWidth, float maxHeight, float& outW, float& outH,
+                                      float& outFontSize) {
+    const std::u32string text = toU32(utf8);
+    const int maxLinesDecl = ct->maxLines;
+    auto textLayout = [&](float fs, bool forceComplex, bool inAutosize, float& w, float& h) {
+        w = 0; h = 0;
+        if (maxWidth < 0 || maxHeight < 0) return;
+        if (ct->overflow == 3 || ct->overflow == 4 || ct->overflow == 5) forceComplex = true;
+        if (ct->letterSpacing != 0.0f || ct->lineHeightMultiplier != 1.0f || ct->lineHeightAdd > 0.0f
+            || ct->underline || ct->strikethrough) forceComplex = true;
+        if (!forceComplex)
+            for (char32_t c : text) if (c == U'\n' || c == U'\t') { forceComplex = true; break; }
+        if (!forceComplex) {
+            // getTextBounds: [0, -0.8 em, n em, 0.2 em]
+            w = text.size() * fs;
+            h = fs;
+        }
+        if (forceComplex || (w > maxWidth && maxLinesDecl > 1 && maxWidth > 0.0f)) {
+            int maxLines = maxLinesDecl;
+            for (bool done = false; !done;) {
+                ClosedFormLayout r = closedFormLayoutComplexText(text, fs, ct->overflow, maxLines, maxWidth, maxHeight,
+                                                                 ct->letterSpacing, ct->lineHeightAdd, ct->lineHeightMultiplier);
+                w = r.w;
+                h = r.h;
+                if (!inAutosize && r.h > maxHeight && ct->overflow == 3) {
+                    // OVERFLOW_ELLIPSIS: fewer lines until the ellipsis shows.
+                    if (r.visibleLines != maxLines) maxLines = r.visibleLines;
+                    else maxLines--;
+                    if (maxLines < 1) done = true;
+                } else {
+                    done = true;
+                }
+            }
+        }
+    };
+    float w = 0, h = 0;
+    outFontSize = fontSize;
+    if (ct->autosize) {
+        const float stepSize = 0.5f;
+        const float minFontSize = ct->minFontSize <= 0 ? 4.0f : ct->minFontSize;
+        const float maxFontSize = ct->maxFontSize <= 0 ? 400.0f : ct->maxFontSize;
+        float min = minFontSize, max = maxFontSize, current = (min + max) / 2.0f;
+        while (max - min >= stepSize) {
+            textLayout(current, true, true, w, h);
+            if (h >= maxHeight) max = current; else min = current;
+            current = (min + max) / 2.0f;
+        }
+        current = std::floor((min - minFontSize) / stepSize) * stepSize + minFontSize;
+        if (current + stepSize < maxFontSize) {
+            textLayout(current + stepSize, true, true, w, h);
+            if (h < maxHeight) current += stepSize;
+        }
+        outFontSize = current;
+        textLayout(current, true, false, w, h);
+    } else {
+        textLayout(fontSize, false, false, w, h);
+    }
+    outW = w;
+    outH = h;
+}
+
 static void measureTextContentEx(Operation* op, PaintContext* pc, RemoteContext& ctx, LayoutState& ls,
                                  float contentMaxW, float contentMaxH, float& outW, float& outH,
                                  float* maxWordW) {
@@ -1103,6 +1262,20 @@ static void measureTextContentEx(Operation* op, PaintContext* pc, RemoteContext&
     } guard{pc, styledMeasure};
 
     std::string text = ctx.getText(tid);
+    if (gClosedFormText && op->opcode() == 239 && !maxWordW) {
+        // The closed-form model: CoreText.measure as the reference runs it over that model.
+        float w = 0, h = 0, fs = fsize;
+        closedFormCoreTextMeasure(static_cast<CoreTextOp*>(op), text, fsize, maxW, maxH, w, h, fs);
+        ls.autoFontSize = static_cast<CoreTextOp*>(op)->autosize ? fs : -1;
+        ls.lastTextW = utf8Count(text) * fs;
+        ls.textAscent = 0.8f * fs;
+        ls.hasTextBaseline = true;
+        ls.textMeasuredW = w;
+        ls.textMeasuredH = h;
+        outW = std::min(maxW, w);
+        outH = std::min(maxH, h);
+        return;
+    }
     // CoreText autosize (the reference's measure with TEXT_MEASURE_AUTOSIZE): the largest size
     // between minFontSize (4) and maxFontSize (400) whose text fits the box, by bisection with
     // 0.5 steps; lines wrap up to maxLines. Paint uses the same size.
@@ -2418,6 +2591,8 @@ static int getOpAnimationId(const Operation* op) {
     }
 }
 
+int layoutDeclaredAnimationId(const Operation* component) { return getOpAnimationId(component); }
+
 // Component.mAnimationId: the ANIMATION_SPEC modifier's id when it has one (inflate), else
 // the id the component was declared with.
 static int animationIdOf(Operation* op, RemoteContext& ctx) {
@@ -2609,6 +2784,9 @@ static void layoutStateLayout(Operation* op, RemoteContext& ctx, MeasurePass& me
     lm.w = self.w; lm.h = self.h; lm.visibility = self.visibility;
     lm.x = 0; lm.y = 0;
     layoutComponent(layout, ctx, measure);
+    // COMPOSITIONAL_MEASURE: the previous state's tree is laid out from the measures as they
+    // are (layoutPreviousTreeCompositional, cmApplyLayoutTree), nothing re-measured here.
+    if (gCompositional) return;
 
     // Every component sharing an animation id with one of the current state takes its
     // measure (measured at exactly that size), but only shows it once laid out, which
@@ -4071,6 +4249,50 @@ static void paintLayoutComponent(Operation* op, RemoteContext& ctx, MeasurePass&
         for (int id : ls.canvasContentIds) ctx.setComponentRoot(id, ctx.mTranslateX, ctx.mTranslateY);
     }
 
+    // A marquee (MarqueeModifierOperation): layout sets the widths, paint the scroll, and the
+    // content is drawn at it (LayoutComponent.paintingComponent: contentFrame + getScrollX()).
+    if (ls.marqueeOp) {
+        auto* mq = static_cast<ModifierMarquee*>(ls.marqueeOp);
+        // layout: the modifier's frame width (the component's, its paddings before it out),
+        // and the content's min intrinsic width plus the spacing.
+        float frame[4];
+        if (gCompositional && ls.hasFrames && layoutModifierFrame(ctx, op, mq, frame)) {
+            mq->componentWidth = frame[2];
+        } else {
+            float w = m.w;
+            for (auto* mod : ls.mods) {
+                if (mod == mq) break;
+                if (mod->opcode() == 58) { CmPad p = cmPadding(mod); w -= p.l + p.r; }
+            }
+            mq->componentWidth = w;
+        }
+        float spacing = mq->spacing;
+        if (ctx.mDensityBehavior == 2) spacing *= ctx.mDensity;
+        float intrinsic = (!gCompositional && (op->opcode() == 208 || op->opcode() == 239))
+                ? ls.lastTextW + ls.paddingLeft + ls.paddingRight
+                : cmMinIntrinsic(op, ctx, true);
+        mq->contentWidth = intrinsic + spacing;
+        // paint
+        const int64_t now = ctx.mClockMillis;
+        if (mq->lastTime == 0) {
+            mq->lastTime = now;
+            mq->startTime = mq->lastTime + static_cast<int64_t>(mq->initialDelayMillis);
+            ctx.needsRepaint();
+        }
+        if (mq->contentWidth > mq->componentWidth && now - mq->startTime > mq->initialDelayMillis) {
+            const float delta = mq->contentWidth - mq->componentWidth;
+            const float duration = delta / (ctx.mDensity * mq->velocity);
+            float elapsed = (now - mq->startTime) / 1000.0f;
+            elapsed = std::fmod(elapsed, duration) / duration;
+            mq->scrollX = (1.0f + static_cast<float>(std::sin(elapsed * 2 * M_PI - M_PI / 2.0f))) / 2.0f * -delta;
+            ctx.needsRepaint();
+        }
+        if (cid != -1) ctx.setComponentScroll(cid, mq->scrollX, 0.0f);
+        pc->matrixTranslate(mq->scrollX, 0);
+        ctx.pushTranslate(mq->scrollX, 0);
+        contentPushed++;
+    }
+
     // Apply scroll translation (direction: 0=vertical, 1=horizontal, matching Java)
     if (ls.hasScroll) {
         // A variable position is driven by the document (its TouchExpression); a constant one
@@ -4082,6 +4304,8 @@ static void paintLayoutComponent(Operation* op, RemoteContext& ctx, MeasurePass&
         // ScrollModifierOperation.paint (compositional): the position held in [0, max].
         if (gCompositional && ls.scrollOp)
             scrollPos = std::max(0.0f, std::min(static_cast<ModifierScroll*>(ls.scrollOp)->maxScroll, scrollPos));
+        if (cid != -1) ctx.setComponentScroll(cid, ls.scrollDirection == 0 ? 0.0f : -scrollPos,
+                                              ls.scrollDirection == 0 ? -scrollPos : 0.0f);
         if (ls.scrollDirection == 0) {
             pc->matrixTranslate(0, -scrollPos);  // vertical scroll
             ctx.pushTranslate(0, -scrollPos);
@@ -4575,6 +4799,9 @@ void LayoutRoot::apply(RemoteContext& context) {
             gCmRelayout = false;
             for (auto* layoutChild : layoutChildren) cmApplyLayoutTree(layoutChild, nullptr, context, measure, nowMs);
             for (auto* layoutChild : layoutChildren) cmTickTree(layoutChild, context, measure, nowMs, maxW, maxH);
+            float rootW = maxW, rootH = maxH;
+            cmApplyRootLayout(context, this, maxW, maxH, nowMs, rootW, rootH);
+            context.setComponentDimension(componentId, rootW, rootH, 0, 0);
             if (gCmRelayout) sSawActiveAnim = true;
             for (auto* layoutChild : layoutChildren) storeMeasuredDimensions(layoutChild, context, measure);
         } else
@@ -4868,9 +5095,13 @@ void ConditionalOp::apply(RemoteContext& context) {
         case 5: condition = (aVal >= bVal); break;
         default: break;
     }
+    lastA = aVal;
+    lastB = bVal;
     if (condition) {
+        executed = true;
         for (auto& child : mChildren) {
             child->apply(context);
+            executedChildOps++;
         }
     } else {
         // A false branch still runs its definitions, in DATA mode so nothing draws. The writer

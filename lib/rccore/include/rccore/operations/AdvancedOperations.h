@@ -1305,18 +1305,33 @@ public:
 };
 
 // ── DataMapIds (145) ──────────────────────────────────────────────────
+// DataMapIds: a dictionary of names to typed ids, published as an object (context.putDataMap)
+// for DataMapLookup.
 class DataMapIdsOp : public Operation {
 public:
+    static constexpr int TYPE_STRING = 0, TYPE_INT = 1, TYPE_FLOAT = 2, TYPE_LONG = 3, TYPE_BOOLEAN = 4;
     int id = 0;
+    std::vector<std::string> names;
+    std::vector<int> types;
+    std::vector<int> ids;
     std::string name() const override { return "DataMapIds"; }
     int opcode() const override { return 145; }
     std::vector<Field> fields() const override { return {}; }
-    void apply(RemoteContext& context) override {}
+    void apply(RemoteContext& context) override { context.putObject(id, this); }
+    // DataMap.getPos: the first entry of that name, or -1.
+    int getPos(const std::string& str) const {
+        for (size_t i = 0; i < names.size(); i++) if (names[i] == str) return static_cast<int>(i);
+        return -1;
+    }
     static void read(WireBuffer& buf, std::vector<std::unique_ptr<Operation>>& ops) {
         auto op = std::make_unique<DataMapIdsOp>();
         op->id = buf.declareId();
         int count = buf.readInt();
-        for (int i = 0; i < count; i++) { buf.readUTF8(); buf.readByte(); buf.readId(); }
+        for (int i = 0; i < count; i++) {
+            op->names.push_back(buf.readUTF8());
+            op->types.push_back(buf.readByte());
+            op->ids.push_back(buf.readId());
+        }
         ops.push_back(std::move(op));
     }
 };
@@ -1328,7 +1343,21 @@ public:
     std::string name() const override { return "DataMapLookup"; }
     int opcode() const override { return 154; }
     std::vector<Field> fields() const override { return {}; }
-    void apply(RemoteContext& context) override {}
+    // DataMapLookup.apply: the key's entry, loaded under this id as its type says.
+    void apply(RemoteContext& context) override {
+        auto* data = dynamic_cast<DataMapIdsOp*>(context.getObject(mapId));
+        if (!data) return;
+        int pos = data->getPos(context.getText(stringId));
+        if (pos < 0) return;
+        int dataId = data->ids[pos];
+        switch (data->types[pos]) {
+            case DataMapIdsOp::TYPE_STRING: context.loadText(id, context.getText(dataId)); break;
+            case DataMapIdsOp::TYPE_INT: context.loadInteger(id, context.getInteger(dataId)); break;
+            case DataMapIdsOp::TYPE_FLOAT: context.loadFloat(id, context.getFloat(dataId)); break;
+            case DataMapIdsOp::TYPE_LONG: context.loadInteger(id, static_cast<int>(context.getLong(dataId))); break;
+            case DataMapIdsOp::TYPE_BOOLEAN: context.loadInteger(id, context.getBoolean(dataId) ? 1 : 0); break;
+        }
+    }
     static void read(WireBuffer& buf, std::vector<std::unique_ptr<Operation>>& ops) {
         auto op = std::make_unique<DataMapLookupOp>();
         op->id = buf.readId();
@@ -2243,6 +2272,10 @@ public:
         ops.push_back(std::move(op));
     }
 
+    // The duration and start as declared (NaN-boxed ids when variables).
+    float duration() const { return mDuration; }
+    float startAt() const { return mStartAt; }
+
 private:
     float mDuration = 0, mStartAt = 0;
     float mOutDuration = 0, mOutStartAt = 0;
@@ -2385,16 +2418,29 @@ public:
 };
 
 // ── MarqueeModifier (228) ─────────────────────────────────────────────
+// MarqueeModifierOperation: a horizontal scroll of the component's content, swept out to the
+// overflow and back on a sine, from the first paint plus the initial delay. A ScrollDelegate:
+// the component's getScrollX is this modifier's scrollX. The layout pass sets the component
+// and content widths, the paint pass the scroll (LayoutOperations, paintLayoutComponent).
 class ModifierMarquee : public Operation {
 public:
+    int iterations = 0, animationMode = 0;
+    float repeatDelayMillis = 0, initialDelayMillis = 0, spacing = 0, velocity = 0;
+    float componentWidth = 0, contentWidth = 0;
+    int64_t lastTime = 0, startTime = 0;
+    float scrollX = 0;
     std::string name() const override { return "MarqueeModifier"; }
     int opcode() const override { return 228; }
     std::vector<Field> fields() const override { return {}; }
     void apply(RemoteContext& context) override {}
     static void read(WireBuffer& buf, std::vector<std::unique_ptr<Operation>>& ops) {
         auto op = std::make_unique<ModifierMarquee>();
-        buf.readInt(); buf.readInt();
-        buf.readFloat(); buf.readFloat(); buf.readFloat(); buf.readFloat();
+        op->iterations = buf.readInt();
+        op->animationMode = buf.readInt();
+        op->repeatDelayMillis = buf.readFloat();
+        op->initialDelayMillis = buf.readFloat();
+        op->spacing = buf.readFloat();
+        op->velocity = buf.readFloat();
         ops.push_back(std::move(op));
     }
 };

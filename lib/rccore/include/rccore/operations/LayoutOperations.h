@@ -526,6 +526,10 @@ public:
 // Layout (bounds and enter/exit) animations: on by default. A conformance harness that wants
 // the settled layout at once, as the reference's with animations off, turns them off.
 void setLayoutAnimationEnabled(bool enabled);
+// The closed-form text model (one em of advance per character, ascent 0.8 em, descent 0.2 em,
+// lines broken greedily on character counts) for CoreText's measure, in place of the font: the
+// model the AndroidX conformance corpus' "ahem" golds were measured with. Off by default.
+void setClosedFormTextMetrics(bool enabled);
 bool isLayoutAnimationEnabled();
 
 // ── StateLayout (217) ──────────────────────────────────────────────────
@@ -589,6 +593,12 @@ class ConditionalOp : public Operation {
 public:
     int type = 0;  // comparison type: 0=EQ, 1=NEQ, 2=LT, 3=LTE, 4=GT, 5=GTE
     float a = 0, b = 0;  // comparison operands (may be NaN-encoded var refs)
+    // What the paints since the last reset did (a trace for tools and tests): the operands as
+    // last resolved, whether the guarded body ran and how many of its operations it ran.
+    float lastA = 0, lastB = 0;
+    bool executed = false;
+    int executedChildOps = 0;
+    void resetTrace() { executed = false; executedChildOps = 0; }
 
     std::string name() const override { return "ConditionalOperations"; }
     int opcode() const override { return 178; }

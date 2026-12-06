@@ -173,6 +173,7 @@ void CoreDocument::updateTimeVariables(RemoteContext& context) {
         ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                  std::chrono::system_clock::now().time_since_epoch()).count();
     }
+    context.mClockMillis = ms;
 
     // Convert epoch-millis to local time components (matching TS RemoteClock)
     time_t sec = static_cast<time_t>(ms / 1000);
@@ -725,7 +726,9 @@ static std::vector<Operation*> clickOrder(RemoteContext& context, const std::vec
     return sorted;
 }
 
-static bool onClickRecursive(RemoteContext& context, const std::vector<std::unique_ptr<Operation>>& ops, float x, float y, float parentX, float parentY, Operation* parent = nullptr) {
+// Component.onClick / onLongPress / onDoubleClick (clickType 0 / 1 / 2, as MultiClickModifier's
+// CLICK_TYPE_*): a click modifier answers a single click only, a multi-click modifier its type.
+static bool onClickRecursive(RemoteContext& context, const std::vector<std::unique_ptr<Operation>>& ops, float x, float y, float parentX, float parentY, Operation* parent = nullptr, int clickType = 0) {
     std::vector<Operation*> order = clickOrder(context, ops);
     for (auto it = order.rbegin(); it != order.rend(); ++it) {
         Operation* const op = *it;
@@ -753,7 +756,7 @@ static bool onClickRecursive(RemoteContext& context, const std::vector<std::uniq
                 if (!op->mChildren.empty()) {
                     float ox = absX, oy = absY;
                     childOrigin(context, op, dim, ox, oy);
-                    if (onClickRecursive(context, op->mChildren, x, y, ox, oy, op)) {
+                    if (onClickRecursive(context, op->mChildren, x, y, ox, oy, op, clickType)) {
                         return true;
                     }
                 }
@@ -766,8 +769,9 @@ static bool onClickRecursive(RemoteContext& context, const std::vector<std::uniq
                         Operation* child = ci->get();
                         int coc = child->opcode();
                         if (coc != 59 && coc != 83) continue;
+                        if (coc == 59 && clickType != 0) continue;
                         auto* mc = coc == 83 ? dynamic_cast<ModifierMultiClick*>(child) : nullptr;
-                        if (coc == 83 && (!mc || mc->clickType != 0)) continue;
+                        if (coc == 83 && (!mc || mc->clickType != clickType)) continue;
                         float fr[4];
                         if (!layoutModifierFrame(context, op, child, fr)) continue;
                         float lx = x - absX - fr[0], ly = y - absY - fr[1];
@@ -788,7 +792,7 @@ static bool onClickRecursive(RemoteContext& context, const std::vector<std::uniq
                     if (handled) return true;
                 } else {
                     for (const auto& child : op->mChildren) {
-                        if (child->opcode() == 59) { // MODIFIER_CLICK
+                        if (child->opcode() == 59 && clickType == 0) { // MODIFIER_CLICK
                             // ClickModifierOperation.onClick: a ripple from the click point
                             // when animations are on, then the actions.
                             if (isLayoutAnimationEnabled()) {
@@ -804,7 +808,7 @@ static bool onClickRecursive(RemoteContext& context, const std::vector<std::uniq
                             return true;
                         } else if (child->opcode() == 83) { // MODIFIER_MULTI_CLICK
                             auto* mc = dynamic_cast<ModifierMultiClick*>(child.get());
-                            if (mc && mc->clickType == 0) {
+                            if (mc && mc->clickType == clickType) {
                                 if (isLayoutAnimationEnabled()) {
                                     mc->rippleStart = context.getFloat(RemoteContext::ID_ANIMATION_TIME);
                                     mc->rippleX = x - absX;
@@ -823,7 +827,7 @@ static bool onClickRecursive(RemoteContext& context, const std::vector<std::uniq
             }
         } else {
             if (!op->mChildren.empty()) {
-                if (onClickRecursive(context, op->mChildren, x, y, parentX, parentY, parent)) {
+                if (onClickRecursive(context, op->mChildren, x, y, parentX, parentY, parent, clickType)) {
                     return true;
                 }
             }
@@ -832,11 +836,10 @@ static bool onClickRecursive(RemoteContext& context, const std::vector<std::uniq
     return false;
 }
 
-bool CoreDocument::onClick(RemoteContext& context, float windowX, float windowY) {
-    // Releasing a drag clicks nothing (scrolling a list would tick the row under the finger).
-    if (mTouchMoved) { mTouchMoved = false; return false; }
-    float docX = windowX;
-    float docY = windowY;
+void CoreDocument::toDocumentCoordinates(RemoteContext& context, float windowX, float windowY,
+                                         float& docX, float& docY) {
+    docX = windowX;
+    docY = windowY;
 
     if (mContentSizing == SIZING_SCALE) {
         float scaleOutput[2] = {1.0f, 1.0f};
@@ -856,6 +859,13 @@ bool CoreDocument::onClick(RemoteContext& context, float windowX, float windowY)
             docY = windowY * mHeight / context.mHeight;
         }
     }
+}
+
+bool CoreDocument::onClick(RemoteContext& context, float windowX, float windowY) {
+    // Releasing a drag clicks nothing (scrolling a list would tick the row under the finger).
+    if (mTouchMoved) { mTouchMoved = false; return false; }
+    float docX, docY;
+    toDocumentCoordinates(context, windowX, windowY, docX, docY);
 
     for (const auto& area : mClickAreas) {
         if (docX >= area.left && docX <= area.right && docY >= area.top && docY <= area.bottom) {
@@ -863,6 +873,19 @@ bool CoreDocument::onClick(RemoteContext& context, float windowX, float windowY)
         }
     }
     return onClickRecursive(context, mOperations, docX, docY, 0, 0);
+}
+
+// CoreDocument.onLongPress / onDoubleClick: the layout only (click areas take single clicks).
+bool CoreDocument::onLongPress(RemoteContext& context, float windowX, float windowY) {
+    float docX, docY;
+    toDocumentCoordinates(context, windowX, windowY, docX, docY);
+    return onClickRecursive(context, mOperations, docX, docY, 0, 0, nullptr, 1);
+}
+
+bool CoreDocument::onDoubleClick(RemoteContext& context, float windowX, float windowY) {
+    float docX, docY;
+    toDocumentCoordinates(context, windowX, windowY, docX, docY);
+    return onClickRecursive(context, mOperations, docX, docY, 0, 0, nullptr, 2);
 }
 
 static bool applyActionsRecursive(RemoteContext& context,

@@ -399,6 +399,11 @@ static float cmInnerIntrinsic(Operation* op, PaintContext* pc, RemoteContext& ct
         ls.lastTextW = savedTextW; ls.textAscent = savedAscent; ls.autoFontSize = savedAuto;
         return cmSanitize(horizontal ? w : h);
     }
+    if (op->opcode() == 234) {
+        // ImageLayout.computeInnerIntrinsicCompositional: the bitmap's size.
+        auto* d = ctx.getBitmapDim(static_cast<LayoutImage*>(op)->imageId);
+        return d ? (horizontal ? (float) d->width : (float) d->height) : 0.0f;
+    }
     if (op->opcode() == 217) {
         // StateLayout: the current state's.
         if (ls.layoutChildren.empty()) return 0.0f;
@@ -1350,10 +1355,24 @@ static void cmMeasureInner(Operation* op, PaintContext* pc, RemoteContext& ctx, 
         float tw = 0.0f, th = 0.0f;
         measureTextContent(op, pc, ctx, ls, maxW, maxH, tw, th);
         auto& ts = cmTextSize(ctx, op);
-        ts.first = tw;
-        ts.second = th;
+        ts.first = ls.textMeasuredW >= 0 ? ls.textMeasuredW : tw;
+        ts.second = ls.textMeasuredH >= 0 ? ls.textMeasuredH : th;
         outW = fixedW ? maxW : cmClampAxis(minW, maxW, tw);
         outH = fixedH ? maxH : cmClampAxis(minH, maxH, th);
+        return;
+    }
+    if (oc == 234) {
+        // ImageLayout: computeSize when both axes are fixed, else computeWrapSize, the bitmap's
+        // own size.
+        float bw = 0.0f, bh = 0.0f;
+        if (auto* d = ctx.getBitmapDim(static_cast<LayoutImage*>(op)->imageId)) { bw = d->width; bh = d->height; }
+        if (fixedW && fixedH) {
+            outW = maxW;
+            outH = maxH;
+        } else {
+            outW = cmClampAxis(minW, maxW, bw);
+            outH = cmClampAxis(minH, maxH, bh);
+        }
         return;
     }
     // LayoutManager.measureInnerCompositional over BoxLayout (and CanvasLayout, the text
@@ -1722,25 +1741,15 @@ static void cmPrepareSubtreeForAncestorEnter(RemoteContext& ctx, Operation* op) 
 
 // Component.applyCompositionalLayout, then (LayoutManager.layout) the children — none under a
 // GONE container, and a container entering from GONE has its subtree snap into place.
-static void cmApplyLayoutTree(Operation* op, Operation* parent, RemoteContext& ctx, MeasurePass& measure,
-                              int64_t now) {
-    int cid = getComponentId(op);
-    if (cid == -1 || !measure.contains(cid)) return;
-    auto& ls = getLS(ctx, op);
-    inflateLayout(op, ls);
-    auto& st = cmAnimState(ctx, op);
-    ComponentMeasure& m = measure.get(cid);
-    CmSpec spec = cmSpecFor(ctx, op, parent);
-    bool wasLayoutGone = !st.firstLayout && visIsGone(st.lvis);
-
-    int scheduled = cmScheduledVisibility(op, ctx);
-    bool holdingBefore = ls.visibilityId >= 0 && cmIsHoldingBefore(st, scheduled, spec);
-    int targetVisibility = holdingBefore ? scheduled : visEffective(m.visibility);
+// Component.applyCompositionalLayout for one component: its new layout bounds and visibility,
+// snapped or animated from the old ones by its spec; the presented bounds follow.
+static void cmApplyLayoutSelf(CmAnimState& st, const CmSpec& spec, float x, float y, float w, float h,
+                              int targetVisibility, bool selfHidden, bool holdingBefore, int64_t now) {
     float oldX = st.lx, oldY = st.ly, oldW = st.lw, oldH = st.lh;
     int oldVis = st.lvis;
-    st.lx = m.x; st.ly = m.y; st.lw = m.w; st.lh = m.h;
+    st.lx = x; st.ly = y; st.lw = w; st.lh = h;
     st.lvis = targetVisibility;
-    st.lSelfHidden = m.selfHidden;
+    st.lSelfHidden = selfHidden;
 
     bool canAnimate = !st.firstLayout && gLayoutAnimationEnabled && spec.enabled;
     if (!canAnimate) {
@@ -1772,6 +1781,40 @@ static void cmApplyLayoutTree(Operation* op, Operation* parent, RemoteContext& c
         }
     }
     st.firstLayout = false;
+}
+
+// RootLayoutComponent.layout under COMPOSITIONAL_MEASURE: the root takes the window size
+// through its own Component.layout, which animates a resize as any bounds change, with the
+// root's spec (AnimationSpec.DEFAULT). Then its tick: the size it presents (and reports).
+static void cmApplyRootLayout(RemoteContext& ctx, Operation* root, float w, float h, int64_t now,
+                              float& outW, float& outH) {
+    auto& st = cmAnimState(ctx, root);
+    cmApplyLayoutSelf(st, cmSpecOf(nullptr), 0.0f, 0.0f, w, h, VIS_VISIBLE, false, false, now);
+    if (st.hasAnim) {
+        cmAnimEvaluate(st.anim, st, now);
+        st.x = st.anim.px; st.y = st.anim.py; st.w = st.anim.pw; st.h = st.anim.ph;
+        if (st.anim.isDone(now)) cmSnap(st, st.anim.holdingLayout);
+        else gCmRelayout = true;
+    }
+    outW = st.w;
+    outH = st.h;
+}
+
+static void cmApplyLayoutTree(Operation* op, Operation* parent, RemoteContext& ctx, MeasurePass& measure,
+                              int64_t now) {
+    int cid = getComponentId(op);
+    if (cid == -1 || !measure.contains(cid)) return;
+    auto& ls = getLS(ctx, op);
+    inflateLayout(op, ls);
+    auto& st = cmAnimState(ctx, op);
+    ComponentMeasure& m = measure.get(cid);
+    CmSpec spec = cmSpecFor(ctx, op, parent);
+    bool wasLayoutGone = !st.firstLayout && visIsGone(st.lvis);
+
+    int scheduled = cmScheduledVisibility(op, ctx);
+    bool holdingBefore = ls.visibilityId >= 0 && cmIsHoldingBefore(st, scheduled, spec);
+    int targetVisibility = holdingBefore ? scheduled : visEffective(m.visibility);
+    cmApplyLayoutSelf(st, spec, m.x, m.y, m.w, m.h, targetVisibility, m.selfHidden, holdingBefore, now);
 
     if (op->opcode() == 217) sSawStateLayout = true;   // the index can flip at any paint
     if (m.isGone()) return;
@@ -1792,18 +1835,24 @@ static void cmApplyLayoutTree(Operation* op, Operation* parent, RemoteContext& c
                 laid.insert(o);
                 for (auto* k : getLS(ctx, o).layoutChildren) stack.push_back(k);
             }
+            // The shared slots (findAnimatedComponents): per animation id, the last component
+            // of each state that carries it.
             std::unordered_map<int, std::vector<Operation*>> shared;
-            for (auto* pane : ls.layoutChildren) {
+            for (size_t i = 0; i < ls.layoutChildren.size(); i++) {
                 std::vector<Operation*> an;
-                collectAnimated(pane, ctx, an);
-                for (auto* c : an) shared[animationIdOf(c, ctx)].push_back(c);
+                collectAnimated(ls.layoutChildren[i], ctx, an);
+                for (auto* c : an) {
+                    auto& v = shared[animationIdOf(c, ctx)];
+                    if (v.empty()) v.assign(ls.layoutChildren.size(), nullptr);
+                    v[i] = c;
+                }
             }
             std::function<void(Operation*, Operation*)> previousTree = [&](Operation* parentOp, Operation* grand) {
                 for (auto* child : getLS(ctx, parentOp).layoutChildren) {
                     int aid = animationIdOf(child, ctx);
                     if (aid != -1) {
                         for (auto* s2 : shared[aid]) {
-                            if (laid.count(s2)) continue;
+                            if (!s2 || laid.count(s2)) continue;
                             laid.insert(s2);
                             cmApplyLayoutTree(s2, parentOp, ctx, measure, now);
                         }
@@ -1836,6 +1885,25 @@ static bool cmSubtreeAnimating(RemoteContext& ctx, Operation* op) {
 // Component.tickAnimationsCompositional, then what applyCompositionalAnimationAsNeeded /
 // ComponentAnimation.paintPresented draw, written into the measure the paint reads: the
 // presented bounds and visibility, the alpha, and the enter / exit effect.
+// A state the StateLayout never laid out keeps the bounds its components were inflated with
+// (whatever the shared-element recopy wrote into their measures), the pane hidden by inflate
+// (StateLayout.hideLayoutsOtherThan): what its never laid out components present.
+static void cmPresentNeverLaidOut(Operation* op, RemoteContext& ctx, MeasurePass& measure, bool pane) {
+    int cid = getComponentId(op);
+    if (cid == -1 || !cmAnimState(ctx, op).firstLayout) return;
+    auto& ls = getLS(ctx, op);
+    inflateLayout(op, ls);
+    auto& m = measure.get(cid);
+    auto exact = [](DimType t) { return t == DimType::EXACT || t == DimType::EXACT_DP; };
+    float w = exact(ls.widthType) ? resolveVar(ls.widthValue, ctx) * dimScale(ls.widthType) : 0.0f;
+    float h = exact(ls.heightType) ? resolveVar(ls.heightValue, ctx) * dimScale(ls.heightType) : 0.0f;
+    m.x = 0; m.y = 0;
+    m.w = ls.padBeforeWidth + w;
+    m.h = ls.padBeforeHeight + h;
+    if (pane) m.visibility = VIS_GONE;
+    for (auto* child : ls.layoutChildren) cmPresentNeverLaidOut(child, ctx, measure, false);
+}
+
 static void cmTickTree(Operation* op, RemoteContext& ctx, MeasurePass& measure, int64_t now,
                        float parentW, float parentH) {
     int cid = getComponentId(op);
@@ -1894,6 +1962,7 @@ static void cmTickTree(Operation* op, RemoteContext& ctx, MeasurePass& measure, 
             if (pane == cur || pane == prev) continue;
             auto& pst = cmAnimState(ctx, pane);
             if (!pst.firstLayout) pst.vis = VIS_GONE;
+            else cmPresentNeverLaidOut(pane, ctx, measure, true);
         }
         if (cur) {
             auto& cst = cmAnimState(ctx, cur);
@@ -1989,24 +2058,30 @@ static void cmStateLayoutMeasured(Operation* op, RemoteContext& ctx, MeasurePass
                 cmSeedTransitionOrigin(ctx, cur, prev, now);
         }
     }
-    // Every component sharing an animation id with one of the current state takes its measure.
-    if (curPos >= 0) {
-        for (const auto& kv : painted) {
-            const auto& slots = kv.second;
-            if (curPos >= (int) slots.size() || !slots[curPos]) continue;
-            int ccid = getComponentId(slots[curPos]);
-            auto& cm = measure.get(ccid);
+    // "Recopy to animationIds the values": each animated component of the current state, in
+    // the order collectAnimatedComponents finds them, gives its measure (as it is at that point:
+    // an earlier copy may have written it) to every other component of its id's slots (the
+    // last of each state, findAnimatedComponents), which is measured at exactly that size.
+    if (curPos >= 0 && curPos < (int) panes.size()) {
+        std::vector<Operation*> currentAnimated;
+        collectAnimated(panes[curPos], ctx, currentAnimated);
+        for (auto* c : currentAnimated) {
+            auto& cm = measure.get(getComponentId(c));
             cm.visibility = VIS_VISIBLE;
-            ComponentMeasure copy = cm;
-            for (size_t i = 0; i < slots.size(); i++) {
-                Operation* ac = slots[i];
-                if (!ac || ac == slots[curPos]) continue;
+            auto it = painted.find(animationIdOf(c, ctx));
+            if (it == painted.end()) continue;
+            for (Operation* ac : it->second) {
+                if (!ac) continue;
                 auto& m2 = measure.get(getComponentId(ac));
-                m2.x = copy.x; m2.y = copy.y; m2.w = copy.w; m2.h = copy.h;
+                if (ac != c) {
+                    const ComponentMeasure copy = measure.get(getComponentId(c));
+                    m2.x = copy.x; m2.y = copy.y; m2.w = copy.w; m2.h = copy.h;
+                }
                 m2.visibility = VIS_VISIBLE;
-                // measured at exactly that size
-                measureComponent(ac, ctx.getPaintContext(), ctx, copy.w, copy.w, copy.h, copy.h, measure);
-                m2.visibility = VIS_VISIBLE;
+                if (ac != c) {
+                    const ComponentMeasure copy = measure.get(getComponentId(c));
+                    measureComponent(ac, ctx.getPaintContext(), ctx, copy.w, copy.w, copy.h, copy.h, measure);
+                }
             }
         }
     }

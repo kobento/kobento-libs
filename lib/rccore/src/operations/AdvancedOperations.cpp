@@ -579,16 +579,15 @@ void TextLookupOp::apply(RemoteContext& context) {
 void TextTransformOp::apply(RemoteContext& context) {
     std::string text = context.getText(srcId);
 
-    // Apply start/len substring extraction (matching TS)
-    int startIdx = std::isnan(start) ? 0 : (int)start;
-    int length = (std::isnan(len) || len == -1.0f) ? (int)text.length() : (int)len;
-    if (startIdx > 0 || length < (int)text.length()) {
-        if (startIdx < (int)text.length()) {
-            text = text.substr(startIdx, length);
-        } else {
-            text = "";
-        }
-    }
+    // Start and length, a variable each when NaN (TextTransform.updateVariables: NaN id 0 reads
+    // float 0); length -1 runs to the end (TextTransform.apply). Out-of-range bounds are clamped
+    // where Java's substring would throw.
+    float s0 = std::isnan(start) ? context.getFloat(Utils::idFromNan(start)) : start;
+    float l0 = std::isnan(len) ? context.getFloat(Utils::idFromNan(len)) : len;
+    int n = (int)text.length();
+    int startIdx = std::max(0, std::min(n, (int)s0));
+    int endIdx = (l0 == -1.0f) ? n : std::max(startIdx, std::min(n, (int)(s0 + l0)));
+    text = text.substr(startIdx, endIdx - startIdx);
 
     switch (operation) {
         case 1: // TEXT_TO_LOWERCASE
@@ -655,10 +654,10 @@ void ComponentValueOp::apply(RemoteContext& context) {
                 case 7: context.loadFloat(valueId, dim->h); break;   // CONTENT_HEIGHT
                 default: context.loadFloat(valueId, 0.0f); break;
             }
-        } else {
-            // No measurement yet - load 1.0f as placeholder
-            context.loadFloat(valueId, 1.0f);
         }
+        // Not laid out (yet, or no such component): nothing is written. The reference's
+        // component writes its values when it lays out (Component.updateComponentValues); until
+        // then the id keeps what the document gave it.
     }
 }
 
@@ -2016,8 +2015,9 @@ void TimeAttributeOp::apply(RemoteContext& context) {
             context.loadFloat(id, static_cast<float>(valueTm.tm_mon));
             break;
         case TIME_DAY_OF_WEEK:
-            // Java: dayOfWeek 0-indexed (0..6), tm_wday is already 0-based (0=Sunday)
-            context.loadFloat(id, static_cast<float>(valueTm.tm_wday));
+            // Java: getDayOfWeek() - 1, the ISO day (Monday 1 .. Sunday 7) from 0: Monday 0 ..
+            // Sunday 6. tm_wday counts from Sunday.
+            context.loadFloat(id, static_cast<float>((valueTm.tm_wday + 6) % 7));
             break;
         case TIME_YEAR:
             context.loadFloat(id, static_cast<float>(valueTm.tm_year + 1900));

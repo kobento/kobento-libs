@@ -732,6 +732,44 @@ static size_t utf16IndexToUtf8Offset(const std::string& utf8, int charIndex) {
     return byteOff;
 }
 
+void SkiaPaintContext::reportTextRun(const char* kind, const std::string& text,
+                                     const std::vector<SkRSXform>& xforms,
+                                     bool hasOrigin, float ox, float oy) {
+    if (!onTextRun) return;
+    const SkMatrix m = mCanvas->getTotalMatrix();
+    TextRunRecord r;
+    r.kind = kind;
+    r.text = text;
+    for (const auto& x : xforms) {
+        SkPoint p = m.mapPoint({x.fTx, x.fTy});
+        SkVector v = m.mapVector(x.fSCos, x.fSSin);
+        r.glyphs.push_back({p.fX, p.fY, static_cast<float>(std::atan2(v.fY, v.fX) * 180.0 / M_PI)});
+    }
+    if (hasOrigin) {
+        SkPoint p = m.mapPoint({ox, oy});
+        r.hasOrigin = true;
+        r.originX = p.fX;
+        r.originY = p.fY;
+    }
+    onTextRun(r);
+}
+
+void SkiaPaintContext::reportStraightRun(const char* kind, const std::string& text, float x, float y) {
+    if (!onTextRun) return;
+    size_t n = mFont.countText(text.c_str(), text.size(), SkTextEncoding::kUTF8);
+    std::vector<SkGlyphID> glyphs(n);
+    mFont.textToGlyphs(text.c_str(), text.size(), SkTextEncoding::kUTF8, SkSpan<SkGlyphID>(glyphs.data(), n));
+    std::vector<SkScalar> widths(n);
+    mFont.getWidths(SkSpan<const SkGlyphID>(glyphs.data(), n), SkSpan<SkScalar>(widths.data(), n));
+    std::vector<SkRSXform> xforms;
+    float adv = 0;
+    for (size_t i = 0; i < n; i++) {
+        xforms.push_back(SkRSXform::Make(1, 0, x + adv, y));
+        adv += widths[i];
+    }
+    reportTextRun(kind, text, xforms, true, x, y);
+}
+
 void SkiaPaintContext::drawTextRun(int textId, int start, int end,
                                    int contextStart, int contextEnd,
                                    float x, float y, bool rtl) {
@@ -755,6 +793,7 @@ void SkiaPaintContext::drawTextRun(int textId, int start, int end,
     // Check canvas total matrix for degenerate state
     SkMatrix m = mCanvas->getTotalMatrix();
     if (!m.isFinite()) return;
+    reportStraightRun("drawTextRun", substr, x, y);
     drawOrMeasureWithFallback(substr, x, y, /*draw=*/true, nullptr);
 }
 
@@ -796,6 +835,7 @@ void SkiaPaintContext::drawTextAnchored(int textId, float x, float y,
                   + (baseline ? textHeight / 2.0f : (-boundsTop));
     }
 
+    reportStraightRun("drawTextAnchored", text, x + hOffset, y + vOffset);
     drawOrMeasureWithFallback(text, x + hOffset, y + vOffset,
                                /*draw=*/true, nullptr);
 }
@@ -862,6 +902,7 @@ void SkiaPaintContext::drawTextOnPath(int textId, int pathId,
         SkSpan<const SkGlyphID>(glyphs.data(), glyphCount),
         SkSpan<const SkRSXform>(xforms.data(), glyphCount),
         mFont);
+    reportTextRun("drawTextOnPath", text, xforms, false, 0, 0);
     if (blob) {
         mCanvas->drawTextBlob(blob, 0, 0, mPaint);
     }

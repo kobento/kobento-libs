@@ -15,7 +15,9 @@
 #include "include/core/SkTextBlob.h"
 #include "include/effects/SkRuntimeEffect.h"
 
+#include <functional>
 #include <stack>
+#include <string>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -92,6 +94,22 @@ public:
     void drawTextOnPath(int textId, int pathId,
                         float hOffset, float vOffset) override;
 
+    /**
+     * A text run as drawn, in device space (a draw recorder's view, for tools and tests):
+     * each glyph's origin on the baseline and the rotation it is drawn at, and for a run
+     * drawn from a point (drawTextRun, drawTextAnchored) that resolved origin.
+     */
+    struct TextRunRecord {
+        const char* kind = "";           // "drawTextRun", "drawTextAnchored", "drawTextOnPath"
+        std::string text;
+        struct Glyph { float x, y, rotationDeg; };
+        std::vector<Glyph> glyphs;
+        bool hasOrigin = false;
+        float originX = 0, originY = 0;
+    };
+    /** Called with every text run drawn, when set. */
+    std::function<void(const TextRunRecord&)> onTextRun;
+
     // Paint
     void applyPaint(const rccore::PaintBundle& bundle) override;
     void savePaint() override;
@@ -156,6 +174,12 @@ public:
     void flush3D() override { m3D.flush(); }
 
 private:
+    // onTextRun: a run of glyphs placed by RSXforms (local space) reported in device space.
+    void reportTextRun(const char* kind, const std::string& text, const std::vector<SkRSXform>& xforms,
+                       bool hasOrigin, float ox, float oy);
+    // onTextRun for a run drawn left to right from (x, y) in the current font.
+    void reportStraightRun(const char* kind, const std::string& text, float x, float y);
+
     /**
      * Adapter from the Paint3D op surface to SoftwarePaint3DContext. Mirrors the
      * reference's ensure3D()/blit3D() pair: the buffer is sized to the canvas lazily, and
@@ -288,6 +312,8 @@ private:
     sk_sp<SkImage> animatedFrame(AnimatedImage& a, int k);
 public:
     bool hasAnimatedImages() const { return !mAnimated.empty(); }
+    /** Whether the path cache holds a path under this id (loaded, appended, tweened, combined). */
+    bool hasPath(int id) const { return mPaths.count(id) > 0 || mPathFloatData.count(id) > 0; }
 private:
 
     /// One stored 2D mesh, already in the shape SkVertices wants.

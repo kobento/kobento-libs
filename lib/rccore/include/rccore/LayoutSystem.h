@@ -212,6 +212,7 @@ struct LayoutState {
     float scrollMaxNan = 0;   // NaN-encoded ID for max scroll variable
     float scrollNotchNan = 0; // NaN-encoded ID for notch/content dimension variable
     Operation* scrollOp = nullptr; // the ModifierScroll (holds the drag offset)
+    Operation* marqueeOp = nullptr; // its ModifierMarquee (a horizontal ScrollDelegate)
     // Computed during scroll-aware measurement
     float scrollContentDimension = 0;
     float scrollHostDimension = 0;
@@ -263,6 +264,9 @@ struct LayoutState {
     // its width modifier says (a fillMaxWidth text is as wide as its words, not its parent).
     float lastTextW = 0, lastTextH = 0;
     float autoFontSize = -1;   // CoreText autosize: the size measure chose (paint uses it)
+    // CoreText.mTextW / mTextH, the text's laid-out size before the bounds clamp it, when the
+    // measure knows it (the closed-form model); -1 otherwise.
+    float textMeasuredW = -1, textMeasuredH = -1;
 
     // ── COMPOSITIONAL_MEASURE (measure policy 5) ──
     // The component's modifiers in declaration order (ComponentModifiers.mList), and its first
@@ -319,6 +323,9 @@ bool layoutZIndex(RemoteContext& ctx, const Operation* component, float& z);
 bool layoutModifierFrame(RemoteContext& ctx, const Operation* component, const Operation* modifier,
                          float frame[4]);
 bool layoutContainsInteractiveFrame(RemoteContext& ctx, const Operation* component, float lx, float ly);
+
+// The animation id a layout component was declared with (-1 for none or not a component).
+int layoutDeclaredAnimationId(const Operation* component);
 
 LayoutOverflowCounts layoutOverflowCounts();
 void resetLayoutOverflowCounts();

@@ -69,6 +69,10 @@ public:
     // Click dispatch and registration
     void addClickArea(int id, const std::string& contentDescription, float left, float top, float right, float bottom, const std::string& metadata);
     bool onClick(RemoteContext& context, float x, float y);
+    bool onLongPress(RemoteContext& context, float x, float y);
+    bool onDoubleClick(RemoteContext& context, float x, float y);
+    /** A window point in the document's coordinates (its content scaling undone). */
+    void toDocumentCoordinates(RemoteContext& context, float windowX, float windowY, float& docX, float& docY);
     bool performClick(RemoteContext& context, int id, const std::string& metadata);
 
     // Accessors
