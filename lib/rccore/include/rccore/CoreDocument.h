@@ -33,9 +33,9 @@ public:
     // Register variable listeners (call once after initFromBuffer)
     void registerListeners(RemoteContext& context);
 
-    // This document's layout-animation state (previous painted bounds per component id).
-    // Per-document because component ids only mean something inside one document; see
-    // animation/LayoutAnimation.h.
+    // A per-document store of previous painted bounds per component id (animation/
+    // LayoutAnimation.h). The layout no longer writes it — COMPOSITIONAL_MEASURE keeps its
+    // animation state in the layout cache — so it stays empty; kept because tools read it.
     LayoutAnimStore& animStore() { return mAnimStore; }
 
     /** The MODIFIER_PROPERTY_BUNDLE of a component (a content's id stands for its layout, as
@@ -80,7 +80,8 @@ public:
     int getHeight() const { return mHeight; }
     /** DOC_DENSITY_BEHAVIOR (header key 27): 0 legacy, 1 pixels, 2 dp. */
     int getDensityBehavior() const { return mDensityBehavior; }
-    /** FEATURE_MEASURE_VERSION (header key 17); absent: 5, COMPOSITIONAL_MEASURE. */
+    /** FEATURE_MEASURE_VERSION (header key 17); absent: 5, COMPOSITIONAL_MEASURE. Informational:
+     *  every document is laid out with COMPOSITIONAL_MEASURE. */
     int getMeasureVersion() const { return mMeasureVersion; }
 
     // Layout optimizations (Java CoreDocument.OPTIMIZATION_*): a bit mask, all on by default;

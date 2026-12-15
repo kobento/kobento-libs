@@ -9,8 +9,8 @@ namespace rccore::d3 {
 
 enum : int { PROJECTION_PERSPECTIVE = 0, PROJECTION_ORTHO = 1 };
 enum : int { M3_IDENTITY = 0, M3_TRANSLATE = 1, M3_SCALE = 2, M3_ROTATE_AXIS = 3,
-             M3_MULTIPLY = 4 };
-enum : int { LIGHT_DIRECTIONAL = 0, LIGHT_POINT = 1 };
+             M3_MULTIPLY = 4, M3_PUSH = 5, M3_POP = 6, M3_STACK_DEPTH = 32 };
+enum : int { LIGHT_DIRECTIONAL = 0, LIGHT_POINT = 1, LIGHT_AMBIENT = 2, LIGHT_KIND_MASK = 0xFF };
 enum : int { P3_CLEAR_DEPTH = 0, P3_MATERIAL = 1, P3_DEPTH_BIAS = 2 };
 
 // Render modes: (backend << 1) | smoothBit. An unimplemented backend falls back to software,

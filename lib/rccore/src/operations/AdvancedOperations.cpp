@@ -1874,43 +1874,51 @@ void UpdateDynamicFloatListOp::apply(RemoteContext& context) {
     context.markVariableDirty(id);
 }
 
+// ImageScaling.java: where a sw x sh source lands inside a width x height box, in whole pixels
+// relative to the box. Returns false when the source has no size (then it fills the box).
+static bool imageScaling(int sw, int sh, float width, float height, int scaleType, float scaleFactor,
+                         int& dLeft, int& dTop, int& dRight, int& dBottom) {
+    const int boxW = (int)width, boxH = (int)height;
+    int dw = boxW, dh = boxH;
+    dLeft = 0; dTop = 0; dRight = dw; dBottom = dh;
+    const auto centre = [&] {
+        dTop = (boxH - dh) / 2; dBottom = dh + dTop;
+        dLeft = (boxW - dw) / 2; dRight = dw + dLeft;
+    };
+    if (sw == 0 || sh == 0) return false;
+    switch (scaleType & 0xFF) {
+        case 0: dh = sh; dw = sw; centre(); break;                       // none
+        case 1:                                                          // inside
+            if (dh > sh && dw > sw) { dh = sh; dw = sw; }
+            else if (sw * height > width * sh) dh = dw * sh / sw;
+            else dw = dh * sw / sh;
+            centre();
+            break;
+        case 2: dh = dw * sh / sw; centre(); break;                      // fill width
+        case 3: dw = dh * sw / sh; centre(); break;                      // fill height
+        case 4:                                                          // fit
+            if (sw * height > width * sh) { dh = dw * sh / sw; dTop = (boxH - dh) / 2; dBottom = dh + dTop; }
+            else { dw = dh * sw / sh; dLeft = (boxW - dw) / 2; dRight = dw + dLeft; }
+            break;
+        case 5:                                                          // crop
+            if (sw * height < width * sh) { dh = dw * sh / sw; dTop = (boxH - dh) / 2; dBottom = dh + dTop; }
+            else { dw = dh * sw / sh; dLeft = (boxW - dw) / 2; dRight = dw + dLeft; }
+            break;
+        case 7: dh = (int)(sh * scaleFactor); dw = (int)(sw * scaleFactor); centre(); break;   // fixed scale
+        default: break;                                                  // fill bounds
+    }
+    return true;
+}
+
 // ── DrawBitmapScaled ───────────────────────────────────────────────────
 void DrawBitmapScaled::apply(RemoteContext& context) {
     if (context.getMode() == ContextMode::PAINT) {
         auto* pc = context.getPaintContext();
         if (!pc) return;
-        // ImageScaling.java: where the source lands inside the destination, in whole pixels.
         const int sw = (int)(oSrcR - oSrcL), sh = (int)(oSrcB - oSrcT);
-        const float width = oDstR - oDstL, height = oDstB - oDstT;
-        const int boxW = (int)width, boxH = (int)height;
-        int dw = boxW, dh = boxH;
-        int dLeft = 0, dTop = 0, dRight = dw, dBottom = dh;
-        const auto centre = [&] {
-            dTop = (boxH - dh) / 2; dBottom = dh + dTop;
-            dLeft = (boxW - dw) / 2; dRight = dw + dLeft;
-        };
-        bool scaled = sw != 0 && sh != 0;
-        if (scaled) switch (scaleType & 0xFF) {
-            case 0: dh = sh; dw = sw; centre(); break;                       // none
-            case 1:                                                          // inside
-                if (dh > sh && dw > sw) { dh = sh; dw = sw; }
-                else if (sw * height > width * sh) dh = dw * sh / sw;
-                else dw = dh * sw / sh;
-                centre();
-                break;
-            case 2: dh = dw * sh / sw; centre(); break;                      // fill width
-            case 3: dw = dh * sw / sh; centre(); break;                      // fill height
-            case 4:                                                          // fit
-                if (sw * height > width * sh) { dh = dw * sh / sw; dTop = (boxH - dh) / 2; dBottom = dh + dTop; }
-                else { dw = dh * sw / sh; dLeft = (boxW - dw) / 2; dRight = dw + dLeft; }
-                break;
-            case 5:                                                          // crop
-                if (sw * height < width * sh) { dh = dw * sh / sw; dTop = (boxH - dh) / 2; dBottom = dh + dTop; }
-                else { dw = dh * sw / sh; dLeft = (boxW - dw) / 2; dRight = dw + dLeft; }
-                break;
-            case 7: dh = (int)(sh * oScaleFactor); dw = (int)(sw * oScaleFactor); centre(); break;   // fixed scale
-            default: break;                                                  // fill bounds
-        }
+        int dLeft, dTop, dRight, dBottom;
+        const bool scaled = imageScaling(sw, sh, oDstR - oDstL, oDstB - oDstT, scaleType, oScaleFactor,
+                                         dLeft, dTop, dRight, dBottom);
         pc->matrixSave();
         pc->clipRect(oDstL, oDstT, oDstR, oDstB);
         if (scaled) pc->drawBitmapInt(imageId, (int)oSrcL, (int)oSrcT, (int)oSrcR, (int)oSrcB,
@@ -1918,6 +1926,31 @@ void DrawBitmapScaled::apply(RemoteContext& context) {
         else pc->drawBitmap(imageId, oDstL, oDstT, oDstR, oDstB);
         pc->matrixRestore();
     }
+}
+
+// ── LayoutImage content ──────────────────────────────────────────────
+// ImageLayout.paintingComponent: the bitmap, scaled into the content box (w x h, the canvas
+// already at its origin) by the component's scale type, clipped to the box; drawn through an
+// alpha layer when the alpha is below 1.
+void paintLayoutImage(const LayoutImage& image, RemoteContext& context, float w, float h) {
+    auto* pc = context.getPaintContext();
+    if (!pc) return;
+    const auto* dim = context.getBitmapDim(image.imageId);
+    if (!dim) return;
+    float alpha = Utils::resolveFloat(image.aspectRatio, context);
+    if (std::isnan(alpha) || alpha > 1.0f) alpha = 1.0f;
+    if (alpha <= 0.0f) return;
+    int dLeft, dTop, dRight, dBottom;
+    const bool scaled = imageScaling(dim->width, dim->height, w, h, image.contentScale, 1.0f,
+                                     dLeft, dTop, dRight, dBottom);
+    pc->matrixSave();
+    pc->clipRect(0, 0, w, h);
+    const bool layer = alpha < 0.999f;
+    if (layer) pc->saveLayerAlpha(alpha, 0, 0, w, h);
+    if (scaled) pc->drawBitmapInt(image.imageId, 0, 0, dim->width, dim->height, dLeft, dTop, dRight, dBottom, -1);
+    else pc->drawBitmap(image.imageId, 0, 0, w, h);
+    if (layer) pc->restoreLayer();
+    pc->matrixRestore();
 }
 
 // ── DrawToBitmap ─────────────────────────────────────────────────────

@@ -94,9 +94,6 @@ public:
     // The document clock's current time, epoch milliseconds (RemoteContext.getClock().millis()),
     // as the last CoreDocument::updateTimeVariables read it.
     int64_t mClockMillis = 0;
-    // The document's measure version (CoreDocument.getMeasureVersion, FEATURE_MEASURE_VERSION):
-    // 5 and above lay out with COMPOSITIONAL_MEASURE, below with the earlier policies.
-    int mMeasureVersion = 5;
 
     // Paint context
     void setPaintContext(PaintContext* pc) { mPaintContext = pc; }

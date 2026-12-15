@@ -10,9 +10,9 @@
 // evaluated in two passes (constraints forward, sizes and coordinator frames backward), and
 // the containers place their children during measure, as the reference does.
 //
-// Included by LayoutOperations.cpp (it uses that file's static helpers). The engine is picked
-// per document by its measure version (FEATURE_MEASURE_VERSION, absent = 5): documents that
-// declare 4 or below keep the earlier measure (measureLayoutManager / layoutManager).
+// Included by LayoutOperations.cpp (it uses that file's static helpers). It is this player's
+// only layout engine: every document is laid out with it, whatever measure version it
+// declares (the earlier policies, measure_v1_1_0 and its predecessors, are not ported).
 // ═════════════════════════════════════════════════════════════════════════════════════════
 
 static constexpr float kCmMax = std::numeric_limits<float>::max();
@@ -160,8 +160,6 @@ static void cmContentLiveOrigin(const LayoutState& ls, RemoteContext& ctx, float
         oy += dy;
     }
 }
-
-static int cmChildCount(const LayoutState& ls) { return (int) ls.layoutChildren.size(); }
 
 // Component.getMeasureVisibility: the visibility the component's modifier schedules (or the
 // one it keeps while a BEFORE exit holds its place), without any override.
@@ -382,21 +380,21 @@ static float cmInnerIntrinsic(Operation* op, PaintContext* pc, RemoteContext& ct
     if (cmIsText(op)) {
         // CoreText / TextLayout.computeInnerIntrinsicCompositional: the widest word for a
         // wrapping text's min width, else the text laid out with the cross axis as the bound.
-        // (The measure's own records — unwrapped width, ascent, autosize — are kept.)
-        float savedTextW = ls.lastTextW, savedAscent = ls.textAscent, savedAuto = ls.autoFontSize;
+        // (The measure's own records — ascent, autosize — are kept.)
+        float savedAscent = ls.textAscent, savedAuto = ls.autoFontSize;
         int maxLines = op->opcode() == 208 ? static_cast<LayoutText*>(op)->maxLines
                                            : static_cast<CoreTextOp*>(op)->maxLines;
         if (maxLines <= 0) maxLines = INT32_MAX;
         float w = 0, h = 0, word = 0;
         if (horizontal && !isMax && maxLines > 1 && op->opcode() == 239) {
             measureTextContentEx(op, pc, ctx, ls, kCmMax, kCmMax, w, h, &word);
-            ls.lastTextW = savedTextW; ls.textAscent = savedAscent; ls.autoFontSize = savedAuto;
+            ls.textAscent = savedAscent; ls.autoFontSize = savedAuto;
             return cmSanitize(word);
         }
         float maxW = horizontal ? kCmMax : crossAvailable;
         float maxH = horizontal ? crossAvailable : kCmMax;
         measureTextContentEx(op, pc, ctx, ls, maxW, maxH, w, h, nullptr);
-        ls.lastTextW = savedTextW; ls.textAscent = savedAscent; ls.autoFontSize = savedAuto;
+        ls.textAscent = savedAscent; ls.autoFontSize = savedAuto;
         return cmSanitize(horizontal ? w : h);
     }
     if (op->opcode() == 234) {
@@ -1346,7 +1344,6 @@ static void cmMeasureInner(Operation* op, PaintContext* pc, RemoteContext& ctx, 
             outW = 0.0f;
             outH = 0.0f;
         }
-        if (found) gFitBoxNeed.erase(cid);
         return;
     }
     if (cmIsText(op)) {
@@ -1925,7 +1922,6 @@ static void cmTickTree(Operation* op, RemoteContext& ctx, MeasurePass& measure, 
     m.effScale = 1.0f;
     m.customFn = -1;
     m.particle = -1.0f;
-    m.holdExit = false;
     if (st.hasAnim && st.anim.hasPresence) {
         const CmAnimation& a = st.anim;
         bool entering = a.targetAlpha > a.startAlpha;

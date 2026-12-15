@@ -2472,6 +2472,9 @@ public:
     }
 };
 
+/** Draws a LayoutImage's bitmap into its content box (w x h at the canvas origin). */
+void paintLayoutImage(const LayoutImage& image, RemoteContext& context, float w, float h);
+
 // ── ColorAttribute (180) ──────────────────────────────────────────────
 // Extracts color components (hue, saturation, brightness, RGBA) from a
 // color variable and stores the result as a float variable.

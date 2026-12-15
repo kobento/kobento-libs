@@ -56,6 +56,16 @@ public:
      * Costs about k^2 the 3D time. 1 by default.
      */
     void setSupersample3D(int k) { m3D.setSupersample(k); }
+
+    /**
+     * Images a document names by URL (BitmapData with ENCODING_URL) come from the host: the
+     * resolver is called on every draw of one, with the image id and its URL, and returns the
+     * image to draw now (null: nothing yet). The canvas clip at that moment says whether the
+     * image is on screen, as on Android, where a player's state is asked the same way. With no
+     * resolver, URL images draw nothing, as before.
+     */
+    using UrlImageResolver = std::function<sk_sp<SkImage>(int imageId, const std::string& url)>;
+    void setUrlImageResolver(UrlImageResolver resolver) { mUrlResolver = std::move(resolver); }
     float currentPaintAlpha() const override { return mPaint.getAlphaf(); }
     SkCanvas* canvas() const { return mCanvas; }   // for custom-component hosts
 
@@ -202,6 +212,7 @@ private:
                          const std::vector<int32_t>& colors,
                          const std::vector<float>& params) override;
         void setTexture3D(int bitmapId) override;
+        void copyTexturePixels();
         void setMaterial3D(float specStrength, float shininess) override;
         void setDepthBias3D(float constant, float slope) override;
         void setSupersample(int k) { mSuper = k < 1 ? 1 : k; }
@@ -226,6 +237,7 @@ private:
         rccore::d3::SoftwarePaint3DContext::CanvasMesh mCanvasMesh;
         /** The active texture as an image, for the canvas path's shader. */
         sk_sp<SkImage> mTexture;
+        bool mTexturePixels = true;   // the software path's copy of mTexture is current
     };
 
     Skia3D m3D{*this};
@@ -288,6 +300,11 @@ private:
 
     std::unordered_map<int, std::string> mTexts;
     std::unordered_map<int, sk_sp<SkImage>> mImages;
+    // URL images: their URLs by id, and the host's resolver (setUrlImageResolver).
+    std::unordered_map<int, std::string> mImageUrls;
+    // The size each URL bitmap declares: source rects are in it, whatever size the host serves.
+    std::unordered_map<int, SkISize> mImageUrlSizes;
+    UrlImageResolver mUrlResolver;
 
     // The bitmap data op is applied on every paint pass; the decoded result is keyed by the
     // bytes it came from so the (expensive) decode happens once per document, not per frame.

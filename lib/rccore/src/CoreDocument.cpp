@@ -10,7 +10,6 @@
 #include "rccore/operations/AdvancedOperations.h"
 #include "rccore/LayoutSystem.h"
 #include "rccore/operations/LayoutOperations.h"
-#include "rccore/animation/LayoutAnimation.h"
 #include "rccore/Utils.h"
 #include <algorithm>
 #include <stdexcept>
@@ -30,9 +29,6 @@ static constexpr int THEME_LIGHT = -3;
 bool CoreDocument::initFromBuffer(WireBuffer& buffer) {
     Operations::init();
     mOperations.clear();
-    // Re-init of this document: drop its layout-animation state so component ids
-    // can't carry stale bounds and trigger spurious transitions. Other documents'
-    // stores are theirs and are left alone.
     mAnimStore.clear();
     mScrollCaptures.clear();
 
@@ -72,6 +68,8 @@ bool CoreDocument::initFromBuffer(WireBuffer& buffer) {
                 mDensityBehavior = std::get<int32_t>(db->second);
             // Header.FEATURE_MEASURE_VERSION (CoreDocument.getMeasureVersion): absent (or -1)
             // means the default, LayoutManager.DEFAULT_MEASURE_TYPE (COMPOSITIONAL_MEASURE).
+            // Read for getMeasureVersion only: this engine lays out every document with
+            // measure policy 5 (COMPOSITIONAL_MEASURE), whatever version it declares.
             auto mv = header->headerMap.find(17);
             if (mv != header->headerMap.end() && std::holds_alternative<int32_t>(mv->second)
                 && std::get<int32_t>(mv->second) != -1)
@@ -145,7 +143,6 @@ const PropertyBundleModifierOp* CoreDocument::propertyBundleOf(int componentId) 
 void CoreDocument::registerListeners(RemoteContext& context) {
     context.clearListeners();
     context.mDensityBehavior = mDensityBehavior;
-    context.mMeasureVersion = mMeasureVersion;
     registerListenersRecursive(context, mOperations);
     if (!std::getenv("RC_NO_PAINT_ONLY")) context.classifyPaintOnlyVars();   // env: A/B the layout cache
 }
@@ -260,7 +257,6 @@ void CoreDocument::applyDataOperations(RemoteContext& context, int theme) {
     context.loadFloat(RemoteContext::ID_WINDOW_HEIGHT, context.mHeight);
     context.loadFloat(RemoteContext::ID_DENSITY, context.mDensity);
     context.mDensityBehavior = mDensityBehavior;
-    context.mMeasureVersion = mMeasureVersion;
     context.loadFloat(RemoteContext::ID_FONT_SIZE, 14.0f * context.mDensity);
     updateTimeVariables(context);
     applyOperations(context, mOperations, theme);
@@ -712,7 +708,6 @@ static std::vector<Operation*> clickOrder(RemoteContext& context, const std::vec
     std::vector<Operation*> out;
     out.reserve(ops.size());
     for (const auto& op : ops) out.push_back(op.get());
-    if (context.mMeasureVersion < 5) return out;
     std::vector<float> z(out.size(), 0.0f);
     bool any = false;
     for (size_t i = 0; i < out.size(); i++)

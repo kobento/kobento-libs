@@ -134,6 +134,21 @@ void SoftwarePaint3DContext::matrix3Op(int sub, const std::vector<float>& a) {
         case M3_SCALE: if (a.size() == 3) scaleM(mModel, a[0], a[1], a[2]); break;
         case M3_ROTATE_AXIS: if (a.size() == 4) rotateAxis(mModel, a[0], a[1], a[2], a[3]); break;
         case M3_MULTIPLY: if (a.size() == 16) multiply(mModel, mModel, a.data()); break;
+        // As the reference: push saves the model matrix (past the stack's depth it is dropped),
+        // pop restores the last one saved (with none saved it does nothing).
+        case M3_PUSH:
+            if ((int) mModelStack.size() < M3_STACK_DEPTH) {
+                std::array<float, 16> m;
+                std::copy(mModel, mModel + 16, m.begin());
+                mModelStack.push_back(m);
+            }
+            break;
+        case M3_POP:
+            if (!mModelStack.empty()) {
+                std::copy(mModelStack.back().begin(), mModelStack.back().end(), mModel);
+                mModelStack.pop_back();
+            }
+            break;
         default: break;
     }
 }
@@ -154,20 +169,35 @@ void SoftwarePaint3DContext::setLights3D(const std::vector<int>& types,
                                          const std::vector<int32_t>& colors,
                                          const std::vector<float>& params) {
     mLights.clear();
-    int n = (int) types.size();
-    for (int i = 0; i < n && (int) mLights.size() < MAX_LIGHTS; i++) {
+    // As the reference: ambient lights add up into the ambient term (0.2 when there is none);
+    // directional and point lights are lit per vertex; any other kind is skipped.
+    float ar = 0.f, ag = 0.f, ab = 0.f;
+    bool ambient = false;
+    int n = (int) std::min(types.size(), colors.size());
+    for (int i = 0; i < n; i++) {
         int p = i * 4;
         if (p + 3 >= (int) params.size()) break;
         int32_t argb = colors[i];
+        float r = ((argb >> 16) & 0xFF) * (1.f / 255.f);
+        float g = ((argb >> 8) & 0xFF) * (1.f / 255.f);
+        float b = (argb & 0xFF) * (1.f / 255.f);
+        float intensity = params[p + 3];
+        int kind = types[i] & LIGHT_KIND_MASK;
+        if (kind == LIGHT_AMBIENT) {
+            ambient = true;
+            ar += r * intensity; ag += g * intensity; ab += b * intensity;
+            continue;
+        }
+        if ((kind != LIGHT_DIRECTIONAL && kind != LIGHT_POINT) || (int) mLights.size() >= MAX_LIGHTS) continue;
         Light l{};
-        l.type = types[i];
-        l.r = ((argb >> 16) & 0xFF) * (1.f / 255.f);
-        l.g = ((argb >> 8) & 0xFF) * (1.f / 255.f);
-        l.b = (argb & 0xFF) * (1.f / 255.f);
+        l.type = kind;
+        l.r = r; l.g = g; l.b = b;
         l.wx = params[p]; l.wy = params[p + 1]; l.wz = params[p + 2];
-        l.intensity = params[p + 3];
+        l.intensity = intensity;
         mLights.push_back(l);
     }
+    if (ambient) { mAmbientR = ar; mAmbientG = ag; mAmbientB = ab; }
+    else { mAmbientR = mAmbientG = mAmbientB = AMBIENT; }
     mLightsTouched = true;
 }
 
@@ -234,7 +264,7 @@ int32_t SoftwarePaint3DContext::litColor(int32_t base, float nx, float ny, float
     if (mSpecStrength > 0.f) {
         return litColorSpecular(base, nx * inv, ny * inv, nz * inv, px, py, pz);
     }
-    float lr = AMBIENT, lg = AMBIENT, lb = AMBIENT;
+    float lr = mAmbientR, lg = mAmbientG, lb = mAmbientB;
     for (int i = 0; i < mNumEyeLights; i++) {
         float lx, ly, lz;
         if (mEType[i] == LIGHT_POINT) {
@@ -265,7 +295,7 @@ int32_t SoftwarePaint3DContext::litColorSpecular(int32_t base, float nfx, float 
     if (vlen > 0.f) { vx = -px / vlen; vy = -py / vlen; vz = -pz / vlen; }
     // Orient the normal toward the viewer so glossy faces light correctly from either side.
     if (nfx * vx + nfy * vy + nfz * vz < 0.f) { nfx = -nfx; nfy = -nfy; nfz = -nfz; }
-    float lr = AMBIENT, lg = AMBIENT, lb = AMBIENT;
+    float lr = mAmbientR, lg = mAmbientG, lb = mAmbientB;
     float sr = 0.f, sg = 0.f, sb = 0.f;
     for (int i = 0; i < mNumEyeLights; i++) {
         float lx, ly, lz;

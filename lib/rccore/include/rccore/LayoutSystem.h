@@ -67,29 +67,19 @@ struct ComponentMeasure {
     // has no case for): its visibility progress, -1 when not.
     float particle = -1.0f;
     float customProgress = 0.0f;
-    // GONE, but kept in the layout for the length of its exit animation (an exit SEQUENCE
-    // BEFORE: Component.isHoldingLayoutForBeforeAnimation).
-    bool holdExit = false;
 
     // The measure cache (Java ComponentMeasure.setCachedConstraints / hasCachedConstraints):
     // the constraints of the last measure in pass `cachePass`. A measure asking again in the
-    // same pass with the same constraints, or with this measured size as the fixed size on
-    // one axis, can keep the result.
+    // same pass with exactly the same constraints keeps the result (COMPOSITIONAL_MEASURE
+    // allows no loose match: allowLooseConstraintCache).
     uint64_t cachePass = 0;
-    uint64_t measuredPass = 0;   // the last pass that measured it (MeasurePass.contains)
     float cMinW = -1, cMaxW = -1, cMinH = -1, cMaxH = -1;
     void setCachedConstraints(uint64_t pass, float minW, float maxW, float minH, float maxH) {
         cachePass = pass; cMinW = minW; cMaxW = maxW; cMinH = minH; cMaxH = maxH;
     }
-    bool hasCachedConstraints(uint64_t pass, float minW, float maxW, float minH, float maxH,
-                              bool allowLoose = true) const {
-        if (cachePass != pass) return false;
-        if (cMinW == minW && cMaxW == maxW && cMinH == minH && cMaxH == maxH) return true;   // exact
-        // COMPOSITIONAL_MEASURE requires exact constraint equality (allowLooseConstraintCache).
-        if (!allowLoose) return false;
-        if (cMinW == minW && cMaxW == maxW && minH == h && maxH == h) return true;           // vertical positioning pass
-        if (cMinH == minH && cMaxH == maxH && minW == w && maxW == w) return true;           // horizontal positioning pass
-        return false;
+    bool hasCachedConstraints(uint64_t pass, float minW, float maxW, float minH, float maxH) const {
+        return cachePass == pass
+            && cMinW == minW && cMaxW == maxW && cMinH == minH && cMaxH == maxH;
     }
 
     // COMPOSITIONAL_MEASURE: the component hid itself in its last measure (a collapsible none
@@ -160,27 +150,8 @@ struct LayoutState {
     // written resolves to GONE.
     int visibilityId = -1;
 
-    // WidthIn/HeightIn constraints
-    float widthInMin = -1, widthInMax = -1;
-    float heightInMin = -1, heightInMax = -1;
-    // requiredWidthIn / requiredHeightIn (DimensionConstraints REQUIRED_*): re-applied after
-    // the parent's maximum, so they may exceed it (applyWidthConstraints).
-    bool widthInRequired = false, heightInRequired = false;
-
-    // Background modifier (for painting)
-    float bgR = 0, bgG = 0, bgB = 0, bgA = 0;
-    int bgColorId = 0;
-    int bgFlags = 0;
-    int bgShape = 0;
+    // Background modifier (traced only)
     bool hasBg = false;
-
-    // Border modifier
-    float borderWidth = 0, borderCorner = 0;
-    float borderR = 0, borderG = 0, borderB = 0, borderA = 0;
-    int borderColorId = 0;
-    int borderFlags = 0;
-    int borderShape = 0;
-    bool hasBorder = false;
 
     // Offset modifier
     float offsetX = 0, offsetY = 0;
@@ -189,7 +160,6 @@ struct LayoutState {
     Operation* animSpec = nullptr;   // its ANIMATION_SPEC modifier (14), if it has one
     // MODIFIER_COLLAPSIBLE_PRIORITY (235): how long it stays in a collapsible row/column.
     bool hasCollapsePriority = false;
-    int collapseOrientation = 0;     // 0 horizontal, 1 vertical
     float collapsePriority = 0.0f;
 
     // GraphicsLayer opacity (attrId 11); may be a NaN-encoded expression variable.
@@ -203,7 +173,6 @@ struct LayoutState {
     // Clip modifiers
     bool hasClipRect = false;
     bool hasRoundedClipRect = false;
-    float clipTopStart = 0, clipTopEnd = 0, clipBottomStart = 0, clipBottomEnd = 0;
 
     // Scroll modifier
     bool hasScroll = false;
@@ -243,12 +212,9 @@ struct LayoutState {
     float alignByLine = 0;  // NaN-encoded baseline ID or literal value
     bool hasAlignBy = false;
 
-    // Text baseline (distance from the component top to the text baseline), captured
-    // during measureText with the component's own typeface applied. Used to align
-    // mixed-style text on a common baseline (see getAlignByValue).
-    float textBaseline = 0;
-    bool hasTextBaseline = false;
-    float textAscent = 0;   // the text's ascent alone (CoreText.mBaseline), padding left out
+    // The text's ascent alone (CoreText.mBaseline), padding left out, captured during its
+    // measure with the component's own typeface applied: an alignBy aligns on it.
+    float textAscent = 0;
 
     // The modifiers that paint or move the canvas, in list order (padding, background,
     // border, clip, rounded clip, offset, ripple). ComponentModifiers.paint walks them in
@@ -260,9 +226,6 @@ struct LayoutState {
     };
     std::vector<PaintMod> paintMods;
 
-    // A text's natural (unwrapped) size from its last measure: its intrinsic size, whatever
-    // its width modifier says (a fillMaxWidth text is as wide as its words, not its parent).
-    float lastTextW = 0, lastTextH = 0;
     float autoFontSize = -1;   // CoreText autosize: the size measure chose (paint uses it)
     // CoreText.mTextW / mTextH, the text's laid-out size before the bounds clamp it, when the
     // measure knows it (the closed-form model); -1 otherwise.

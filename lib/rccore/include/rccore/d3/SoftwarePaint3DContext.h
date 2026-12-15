@@ -1,4 +1,6 @@
 #pragma once
+
+#include <array>
 // SoftwarePaint3DContext: the pure-software 3D renderer.
 //
 // Port of the reference JavaPaint3DContext. Owns an ARGB color buffer and a float depth buffer,
@@ -107,6 +109,8 @@ private:
     void drawMeshWireframe(const Mesh& m, int32_t lineColor, int w, int h, int mode);
 
     float mProj[16], mView[16], mModel[16], mPV[16], mMVP[16], mMV[16];
+    // M3_PUSH / M3_POP: saved model matrices, at most M3_STACK_DEPTH.
+    std::vector<std::array<float, 16>> mModelStack;
     std::map<int, Mesh> mMeshes;
 
     std::vector<int32_t> mColor;
@@ -116,6 +120,8 @@ private:
     int mSuper = 1;
 
     std::vector<Light> mLights;
+    // Ambient term: the sum of the document's LIGHT_AMBIENT lights, or 0.2 when it gives none.
+    float mAmbientR = 0.2f, mAmbientG = 0.2f, mAmbientB = 0.2f;
     bool mLightsTouched = false;
 
     int mNumEyeLights = 0;

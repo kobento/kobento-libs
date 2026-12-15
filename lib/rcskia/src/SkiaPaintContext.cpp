@@ -479,10 +479,10 @@ void SkiaPaintContext::drawMesh(int meshId, int blend, int imageId) {
     SkBlendMode mode = SkBlendMode::kDst;    // colours only: take the vertex colours
     if (blend == rccore::mesh2d::BLEND_MODULATE && imageId != rccore::mesh2d::NO_IMAGE
         && !e.uv.empty()) {
-        auto img = mImages.find(imageId);
-        if (img != mImages.end() && img->second) {
-            const float tw = static_cast<float>(img->second->width());
-            const float th = static_cast<float>(img->second->height());
+        auto image = imageFor(imageId);
+        if (image) {
+            const float tw = static_cast<float>(image->width());
+            const float th = static_cast<float>(image->height());
             texs.resize(e.uv.size());
             for (size_t i = 0; i < e.uv.size(); i++) {
                 // uv is 0..1 with (0,0) at the TOP LEFT and there is no v flip. The 3D path
@@ -490,7 +490,7 @@ void SkiaPaintContext::drawMesh(int meshId, int blend, int imageId) {
                 // not, and matching Android here is what makes a textured mesh portable.
                 texs[i] = SkPoint{e.uv[i].fX * tw, e.uv[i].fY * th};
             }
-            paint.setShader(img->second->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+            paint.setShader(image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                                     SkSamplingOptions(SkFilterMode::kLinear),
                                                     nullptr));
             mode = SkBlendMode::kModulate;
@@ -673,6 +673,10 @@ sk_sp<SkImage> SkiaPaintContext::animatedFrame(AnimatedImage& a, int k) {
 }
 
 sk_sp<SkImage> SkiaPaintContext::imageFor(int imageId) {
+    if (!mImageUrls.empty()) {
+        auto url = mImageUrls.find(imageId);
+        if (url != mImageUrls.end()) return mUrlResolver ? mUrlResolver(imageId, url->second) : nullptr;
+    }
     auto an = mAnimated.find(imageId);
     if (an != mAnimated.end() && an->second.total > 0.0 && !an->second.starts.empty()) {
         AnimatedImage& a = an->second;
@@ -705,6 +709,14 @@ void SkiaPaintContext::drawBitmapInt(int imageId,
     auto img = imageFor(imageId);
     if (!img) return;
     SkRect src = SkRect::MakeLTRB(srcL, srcT, srcR, srcB);
+    // A URL bitmap's source rect is in the size the document declared; the host may serve
+    // another size (a smaller tier, a placeholder): map it onto the image served.
+    auto declared = mImageUrlSizes.find(imageId);
+    if (declared != mImageUrlSizes.end() && declared->second.width() > 0 && declared->second.height() > 0
+        && (declared->second.width() != img->width() || declared->second.height() != img->height())) {
+        src = SkMatrix::Scale((float) img->width() / declared->second.width(),
+                              (float) img->height() / declared->second.height()).mapRect(src);
+    }
     SkRect dst = SkRect::MakeLTRB(dstL, dstT, dstR, dstB);
     mCanvas->drawImageRect(img, src, dst,
                            SkSamplingOptions(SkFilterMode::kLinear),
@@ -1136,8 +1148,14 @@ void SkiaPaintContext::loadBitmap(int imageId, int widthAndType,
         return;
     }
 
+    if (encoding == ENCODING_URL) {
+        // Served by the host, at draw time (setUrlImageResolver).
+        mImageUrls[imageId] = std::string(data.begin(), data.end());
+        mImageUrlSizes[imageId] = SkISize::Make(width, height);
+        return;
+    }
     if (encoding != ENCODING_INLINE) {
-        // URL/file encodings not supported in CLI tool
+        // File encodings not supported
         return;
     }
 
@@ -1773,9 +1791,9 @@ void SkiaPaintContext::applyPaintBundle(const PaintBundle& bundle) {
                 for (auto& bu : shaderData->bitmapUniforms) {
                     const auto* child = effect->findChild(bu.name);
                     if (!child) continue;
-                    auto imgIt = mImages.find(bu.bitmapId);
-                    if (imgIt != mImages.end() && imgIt->second) {
-                        children[child->index] = imgIt->second->makeShader(
+                    auto image = imageFor(bu.bitmapId);
+                    if (image) {
+                        children[child->index] = image->makeShader(
                             SkTileMode::kClamp, SkTileMode::kClamp,
                             SkSamplingOptions(SkFilterMode::kLinear));
                     }
@@ -1839,14 +1857,14 @@ void SkiaPaintContext::applyPaintBundle(const PaintBundle& bundle) {
                 SkTileMode tileY = static_cast<SkTileMode>((tileModes >> 16) & 0xF);
 
                 // Look up the decoded bitmap image and create a shader
-                auto it = mImages.find(bitmapId);
-                if (it != mImages.end() && it->second) {
+                auto image = imageFor(bitmapId);
+                if (image) {
                     SkSamplingOptions sampling(SkFilterMode::kLinear);
                     int filterMode = filter & 0xF;
                     if (filterMode == 1) {
                         sampling = SkSamplingOptions(SkFilterMode::kNearest);
                     }
-                    auto shader = it->second->makeShader(tileX, tileY, sampling);
+                    auto shader = image->makeShader(tileX, tileY, sampling);
                     if (shader) {
                         mPaint.setShader(shader);
                     }
@@ -2136,6 +2154,7 @@ void SkiaPaintContext::Skia3D::drawMesh3D(int meshId, int mode) {
     // edge pixel the supersampled buffer leaves partly covered, drawn over itself N times,
     // turns opaque: every edge came out stepped. 2D still interleaves in document order:
     // every 2D draw, transform or clip flushes first.
+    copyTexturePixels();
     c->drawMesh3D(meshId, mode);
     mPending = true;
 }
@@ -2209,15 +2228,24 @@ void SkiaPaintContext::Skia3D::drawMesh3DCanvas(int meshId, bool smooth) {
 void SkiaPaintContext::Skia3D::setTexture3D(int bitmapId) {
     auto* c = ensure();
     if (!c) return;
-    auto it = mOwner.mImages.find(bitmapId);
-    if (it == mOwner.mImages.end() || !it->second) {
+    // The canvas path samples mTexture directly; the software path needs the pixels, copied
+    // when it first draws with them (a scene of canvas meshes would copy every texture of
+    // every tile, every frame, for nothing).
+    mTexture = mOwner.imageFor(bitmapId);
+    mTexturePixels = false;
+    if (!mTexture) {
         c->setTextureData({}, 0, 0);
-        mTexture.reset();
-        return;
+        mTexturePixels = true;
     }
-    mTexture = it->second;   // the canvas path samples this directly rather than a pixel copy
-    SkImage* img = it->second.get();
-    int w = img->width(), h = img->height();
+}
+
+void SkiaPaintContext::Skia3D::copyTexturePixels() {
+    if (mTexturePixels) return;
+    mTexturePixels = true;
+    auto* c = ensure();
+    if (!c) return;
+    SkImage* img = mTexture.get();
+    int w = img ? img->width() : 0, h = img ? img->height() : 0;
     if (w <= 0 || h <= 0) { c->setTextureData({}, 0, 0); return; }
     std::vector<int32_t> pixels(static_cast<size_t>(w) * h);
     SkImageInfo info = SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kUnpremul_SkAlphaType);
